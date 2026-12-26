@@ -1,0 +1,214 @@
+name: Check bounded GFF3 scans and marker boundaries
+on:
+  push:
+    branches: ['verify/gff3-boundaries-fb85e14']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare GFF3 reader outputs and elapsed times
+        if: success() || failure()
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          def outcome(m,path,n):
+              try:
+                  return read(m,path,n)
+              except (ValueError,StopIteration) as exc:
+                  return type(exc),str(exc)
+          row='chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID={};Name=A=B\n'
+          examples=0
+          for compressed in (False,True):
+              test=Path('probe.gff3.gz' if compressed else 'probe.gff3')
+              for nrec in (1,4,17):
+                  body='##gff-version 3\n\n# start\n' + ''.join(row.format(i)+'###\n\n' for i in range(nrec))
+                  for suffix in ('','##FASTA\n>chr1\nACGT\n'):
+                      for ending in ('\n','\r\n'):
+                          store(test,(body+suffix).replace('\n',ending).encode())
+                          for n in [0,1,2,nrec,nrec+1,None]:
+                              a,b=[outcome(m,test,n) for m in [old,new]]
+                              if isinstance(a,tuple):
+                                  assert a==b and n==0,(a,b)
+                              else:
+                                  check(a,b)
+                                  assert len(b)==(nrec if n is None else min(nrec,n))
+                              examples+=1
+          print('CONTROL',examples,'prefix cases identical, including CRLF, blank lines, comments and FASTA')
+          real=Path('pyranges1/data/ncbi.gff.gz')
+          for n in [1,10,1000,None]:
+              check(read(old,real,n),read(new,real,n))
+          print('CONTROL bundled NCBI annotation matches for 4 limits')
+          raw=Path('dmel.gff3').read_bytes()
+          assert len(raw)==9023416
+          print('INPUT',len(raw),raw.count(b'\n'),raw.count(b'##FASTA'))
+          for path in [Path('dmel.gff3'),Path('dmel.gff3.gz')]:
+              store(path,raw)
+              import io
+              class Position(io.BytesIO):
+                  def close(self):
+                      if not self.closed: self.consumed=self.tell()
+                      super().close()
+              positions=[]
+              for m in (old,new):
+                  buf=Position(raw)
+                  name='gzip.open' if path.suffix=='.gz' else 'builtins.open'
+                  with patch(name,return_value=buf):
+                      limit=m._gff3_records_before_fasta(path) if m==old else m._gff3_records_before_fasta(path,1)
+                  assert limit is None
+                  positions.append(buf.consumed)
+              print('CONTROL',path,'simulated decoded stream bytes scanned for nrows=1',positions)
+              assert positions[0]==len(raw) and positions[1]<16384
+              for n in [1,1000,45000,None]:
+                  ref=read(old,path,n)
+                  check(ref,read(new,path,n))
+                  if n: assert len(ref)==n
+                  times={old:[],new:[]}
+                  for i in range(8):
+                      for m in ([old,new] if i%2==0 else [new,old]):
+                          start=time.perf_counter()
+                          out=read(m,path,n)
+                          elapsed=1000*(time.perf_counter()-start)
+                          times[m].append(elapsed)
+                          check(ref,out)
+                          del out
+                  a,b=map(statistics.median,times.values())
+                  print(f'RESULT {path} nrows={n} rows={len(ref)} old_ms={a:.3f} new_ms={b:.3f} speedup={a/b:.3f}')
+          for p in [Path('dmel.gff3'),Path('dmel.gff3.gz')]:
+              with patch.object(old,'_pyarrow_csv',return_value=None), patch.object(new,'_pyarrow_csv',return_value=None):
+                  check(read(old,p,None),read(new,p,None))
+          print('CONTROL complete annotation also matches with Arrow disabled')
+          import tracemalloc,itertools,gc
+          prior=types.ModuleType('pyranges1.previous_readers')
+          prior.__package__='pyranges1'
+          sys.modules[prior.__name__]=prior
+          source=subprocess.check_output(['git','show','fb85e14f7d4a4207b38078e77c8099286f1ec094:pyranges1/readers.py'],text=True)
+          exec(compile(source,'previous_readers.py','exec'),prior.__dict__)
+          modules={'base':old,'limit':prior,'block':new}
+          first=b'##gff-version 3\n'
+          row=b'chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID=g1\n'
+          marker=b'##FASTA\n>chr1\n'
+          for compressed in [False,True]:
+              p=Path('split.gff3.gz' if compressed else 'split.gff3')
+              for split in range(0,8):
+                  padding=2*(1<<20)-len(first)-len(row)-split
+                  body=first+b'#'+b'x'*(padding-2)+b'\n'+row+marker+b'NNNN\n'
+                  store(p,body)
+                  for m in modules.values():
+                      assert m._gff3_records_before_fasta(p)==1
+                      for fn in [m.read_gff3,m.read_gff]:
+                          for n in (1,2,None):
+                              frame=fn(p,nrows=n)
+                              assert frame.ID.tolist()==['g1'] and frame.Start.tolist()==[9] and frame.End.tolist()==[20]
+          print('CONTROL 16 real block boundaries matched on both entry points, full read and limits 1 and 2')
+          for compressed in [False,True]:
+              p=Path('large.gff3.gz' if compressed else 'large.gff3')
+              for name,body in [('no-marker',raw*7),('early-marker',first+row*1000+marker+(b'N'*79+b'\n')*425000)]:
+                  if compressed:
+                      p.write_bytes(gzip.compress(body,compresslevel=1,mtime=0))
+                  else:
+                      p.write_bytes(body)
+                  print('INPUT',p,name,len(body),p.stat().st_size)
+                  measures={key:[] for key in modules}
+                  for order in itertools.permutations(modules):
+                      for key in order:
+                          begin=time.perf_counter()
+                          found=modules[key]._gff3_records_before_fasta(p)
+                          measures[key].append((time.perf_counter()-begin)*1000)
+                          assert found==(1000 if name=='early-marker' else None)
+                  for key,m in modules.items():
+                      gc.collect()
+                      tracemalloc.start()
+                      m._gff3_records_before_fasta(p)
+                      peak=tracemalloc.get_traced_memory()[1]/2**20
+                      tracemalloc.stop()
+                      print('SCAN',name,p,key,'median ms',round(statistics.median(measures[key]),3),'traced MiB',round(peak,3))
+                  if name=='early-marker':
+                      for n in [1,1001,None]:
+                          with patch.object(old,'_pyarrow_csv',return_value=None), patch.object(new,'_pyarrow_csv',return_value=None), patch.object(prior,'_pyarrow_csv',return_value=None):
+                              ref=read(old,p,n)
+                              assert len(ref)==(1 if n==1 else 1000)
+                              times={key:[] for key in modules}
+                              for m in modules.values():
+                                  check(ref,read(m,p,n))
+                              for order in itertools.permutations(modules):
+                                  for key in order:
+                                      begin=time.perf_counter()
+                                      frame=read(modules[key],p,n)
+                                      times[key].append(1000*(time.perf_counter()-begin))
+                                      check(ref,frame)
+                              print('FILE',p,n,'1000 synthetic records with N-only tail, pandas path, median ms',{k:round(statistics.median(v),3) for k,v in times.items()})
+          PY
+      - name: Check style separately
+        if: success() || failure()
+        run: |
+          ruff format --check pyranges1/readers.py
+          ruff check pyranges1/readers.py
