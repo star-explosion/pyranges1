@@ -1,0 +1,130 @@
+name: Compare GFF3 preview bytes and 100k-row boundaries
+on:
+  push:
+    branches: ['verify/gff3-chunks-c557f57']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          git show HEAD^:pyranges1/readers.py > pyranges1/before_readers.py
+      - name: Compare GFF3 reader outputs and elapsed times
+        if: success() || failure()
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gzip, time, platform, statistics, importlib.metadata as meta
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          import numpy as np
+          import pyarrow
+          from pyranges1 import readers as new, before_readers as old
+
+          print('ENV',platform.python_version(),pd.__version__,pyarrow.__version__,meta.version('gtfreader'))
+          for mod in (old,new):
+              print('INPUT',mod.__file__)
+              assert Path(mod.__file__).resolve().parent==Path('pyranges1').resolve()
+          def check(a,b):
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          def rchar():
+              return int(Path('/proc/self/io').read_text().splitlines()[0].split()[1])
+          def timed(func,path,n):
+              start=rchar()
+              t=time.perf_counter_ns()
+              result=func(path,nrows=n)
+              dt=(time.perf_counter_ns()-t)/1e6
+              return result,dt,rchar()-start
+          raw=Path('dmel.gff3').read_bytes()
+          assert len(raw)==9023416 and b'##FASTA' not in raw
+          Path('dmel.gff3.gz').write_bytes(gzip.compress(raw,mtime=0))
+          for p in (Path('dmel.gff3'),Path('dmel.gff3.gz')):
+              for n in (1,1000):
+                  ref=old.read_gff3(p,nrows=n)
+                  for entry in ('read_gff3','read_gff'):
+                      funcs=[getattr(mod,entry) for mod in (old,new)]
+                      samples={func:[] for func in funcs}
+                      for i in range(9):
+                          for func in (funcs if i%2==0 else reversed(funcs)):
+                              res,dt,char=timed(func,p,n)
+                              check(ref,res)
+                              assert len(res)==n
+                              if i:
+                                  samples[func].append((dt,char))
+                      pairs=[(round(statistics.median(t for t,b in xs),3),statistics.median(b for t,b in xs)) for xs in samples.values()]
+                      print('RESULT',entry,p,p.stat().st_size,n,'old,new ms and process rchar',pairs)
+                      assert pairs[0][1]>=p.stat().st_size and pairs[1][1]<p.stat().st_size//2
+          print('CONTROL 8 real file preview cases passed, exact frames across both entry points')
+          total=100003
+          rows=[]
+          for k in range(total):
+              if k in (0,50000,99998,99999,100000,100001):
+                  rows.append('# contains ##FASTA inside a comment\r\n\r\n###\r\n')
+              chrom=1 if k<100000 else 2
+              rows.append(f'chr{chrom}\tsrc\tgene\t{k+1}\t{k+3}\t.\t+\t.\tID=id{k};Name=a%3Db\r\n')
+          header=b'##gff-version 3\r\n'
+          data=header+''.join(rows).encode()
+          assert data.count(b'\tsrc\t')==total
+          def write_input(path,body,gz):
+              if not gz:
+                  path.write_bytes(body)
+                  return
+              # A logical line and the FASTA directive can span gzip members.
+              splits=[0,len(header)+1,body.index(b'ID=id99999')+3,body.index(b'ID=id100000')+5]
+              if b'\n##FASTA' in body:
+                  splits.append(body.rindex(b'\n##FASTA')+4)
+              splits.append(len(body))
+              path.write_bytes(b''.join(gzip.compress(body[i:j],compresslevel=1,mtime=0) for i,j in zip(splits,splits[1:])))
+          checks=0
+          for gz in (False,True):
+              path=Path('edge.gff3.gz' if gz else 'edge.gff3')
+              for fasta in (False,True):
+                  body=data+(b'##FASTA\r\n>chr1\r\nNNNN\r\n' if fasta else b'')
+                  write_input(path,body,gz)
+                  for n in (99999,100000,100001,total,total+1,None):
+                      count=min(total,n if n is not None else total)
+                      ref=old.read_gff3(path,nrows=n)
+                      for entry in ('read_gff3','read_gff'):
+                          got=getattr(new,entry)(path,nrows=n)
+                          check(ref,got)
+                          assert len(got)==count
+                          np.testing.assert_array_equal(got['Start'].to_numpy(),np.arange(count))
+                          np.testing.assert_array_equal(got['End'].to_numpy(),np.arange(count)+3)
+                          assert got['ID'].tolist()==[f'id{v}' for v in range(count)]
+                          assert got['Chromosome'].tolist()==['chr1']*min(count,100000)+['chr2']*max(0,count-100000)
+                          checks+=1
+                  print('CONTROL',gz,fasta,'checked both readers at all limits')
+          print('CONTROL',checks,'data-frame comparisons across 100000 rows passed')
+          # Exercise the real Arrow implementation as well as the pandas-only path.
+          for gz in (False,True):
+              path=Path('full.gff3.gz' if gz else 'full.gff3')
+              for fasta in (False,True):
+                  write_input(path,data+(b'##FASTA\r\n>chr1\r\nNNNN\r\n' if fasta else b''),gz)
+                  for enabled in (True,False):
+                      with patch.object(old,'_pyarrow_csv',wraps=old._pyarrow_csv if enabled else lambda:None), patch.object(new,'_pyarrow_csv',wraps=new._pyarrow_csv if enabled else lambda:None):
+                          with patch.object(new,'_gff3_records_before_fasta',wraps=new._gff3_records_before_fasta) as scan:
+                              a=old.read_gff(path)
+                              b=new.read_gff(path)
+                              check(a,b)
+                              assert len(a)==total
+                              if not enabled or fasta:
+                                  assert scan.called
+                              print('CONTROL full',gz,fasta,'arrow available',enabled,'pandas scan called',scan.called)
+          print('CONTROL 8 full-read comparisons passed')
+          PY
