@@ -1,0 +1,133 @@
+name: Check GFF3 row limits
+on:
+  push:
+    branches: ['verify/gff3-d5dfe54']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d5dfe5431764221dd2ebd99e91fd51942ced5a6d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d5dfe5431764221dd2ebd99e91fd51942ced5a6d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare GFF3 reader outputs and elapsed times
+        if: success() || failure()
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          def outcome(m,path,n):
+              try:
+                  return read(m,path,n)
+              except (ValueError,StopIteration) as exc:
+                  return type(exc),str(exc)
+          row='chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID={};Name=A=B\n'
+          examples=0
+          for compressed in (False,True):
+              test=Path('probe.gff3.gz' if compressed else 'probe.gff3')
+              for nrec in (1,4,17):
+                  body='##gff-version 3\n\n# start\n' + ''.join(row.format(i)+'###\n\n' for i in range(nrec))
+                  for suffix in ('','##FASTA\n>chr1\nACGT\n'):
+                      for ending in ('\n','\r\n'):
+                          store(test,(body+suffix).replace('\n',ending).encode())
+                          for n in [0,1,2,nrec,nrec+1,None]:
+                              a,b=[outcome(m,test,n) for m in [old,new]]
+                              if isinstance(a,tuple):
+                                  assert a==b and n==0,(a,b)
+                              else:
+                                  check(a,b)
+                                  assert len(b)==(nrec if n is None else min(nrec,n))
+                              examples+=1
+          print('CONTROL',examples,'prefix cases identical, including CRLF, blank lines, comments and FASTA')
+          real=Path('pyranges1/data/ncbi.gff.gz')
+          for n in [1,10,1000,None]:
+              check(read(old,real,n),read(new,real,n))
+          print('CONTROL bundled NCBI annotation matches for 4 limits')
+          raw=Path('dmel.gff3').read_bytes()
+          assert len(raw)==9023416
+          print('INPUT',len(raw),raw.count(b'\n'),raw.count(b'##FASTA'))
+          for path in [Path('dmel.gff3'),Path('dmel.gff3.gz')]:
+              store(path,raw)
+              for n in [1,1000,45000,None]:
+                  ref=read(old,path,n)
+                  check(ref,read(new,path,n))
+                  if n: assert len(ref)==n
+                  times={old:[],new:[]}
+                  for i in range(8):
+                      for m in ([old,new] if i%2==0 else [new,old]):
+                          start=time.perf_counter()
+                          out=read(m,path,n)
+                          elapsed=1000*(time.perf_counter()-start)
+                          times[m].append(elapsed)
+                          check(ref,out)
+                          del out
+                  a,b=map(statistics.median,times.values())
+                  print(f'RESULT {path} nrows={n} rows={len(ref)} old_ms={a:.3f} new_ms={b:.3f} speedup={a/b:.3f}')
+          PY
+      - name: Check style separately
+        if: success() || failure()
+        run: |
+          ruff format --check pyranges1/readers.py
+          ruff check pyranges1/readers.py
