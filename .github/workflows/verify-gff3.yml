@@ -1,0 +1,54 @@
+name: Measure GFF3 pre-scan cost
+on:
+  push:
+    branches: ['verify/gff3-scan-cost']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d5dfe5431764221dd2ebd99e91fd51942ced5a6d
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compare helper time on plain and compressed GFF3
+        run: |
+          git rev-parse HEAD
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          from pathlib import Path
+          import ast,gzip,io,random,statistics,subprocess,time
+          def helper(s):
+              node=next(x for x in ast.parse(s).body if isinstance(x,ast.FunctionDef) and x.name=='_gff3_records_before_fasta')
+              ns={'Path':Path,'io':io,'_HASH':ord('#')}
+              exec(compile(ast.Module(body=[node],type_ignores=[]),'reader','exec'),ns)
+              return ns[node.name]
+          plain=Path('dmel.gff3')
+          z=Path('dmel.gff3.gz')
+          z.write_bytes(gzip.compress(plain.read_bytes(),mtime=0))
+          src=Path('pyranges1/readers.py').read_text()
+          base=helper(subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True))
+          edit=src.replace('            if line.startswith(b"##FASTA"):\n                return records\n            if line.strip() and not line.startswith(b"#"):', '            if line[0] == _HASH:\n                if line.startswith(b"##FASTA"):\n                    return records\n            elif line.strip():')
+          assert src!=edit
+          def buffered(text):
+              return text.replace('        for line in fh:', '        for line in io.BufferedReader(fh) if compressed else fh:')
+          methods={'upstream':lambda p,n:base(p),'limit':helper(src),'first_byte':helper(edit),'buffer':helper(buffered(src)),'both':helper(buffered(edit))}
+          rng=random.Random(2732)
+          for p in [plain,z]:
+              for n in [1,1000,45000]:
+                  samples={key:[] for key in methods}
+                  for i in range(12):
+                      for name in rng.sample(list(methods),len(methods)):
+                          a=time.perf_counter()
+                          out=methods[name](p,n)
+                          elapsed=1000*(time.perf_counter()-a)
+                          assert out is None
+                          if i>1:samples[name].append(elapsed)
+                  print('RESULT',p,n,{key:round(statistics.median(values),4) for key,values in samples.items()})
+          PY
