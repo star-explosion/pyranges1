@@ -1,0 +1,116 @@
+name: Check GFF3 previews after combining both release notes
+on:
+  push:
+    branches: ['verify/preview-after-227-28f2bdd']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, py: '3.12', env: py312}
+          - {os: macos-15-intel, py: '3.13', env: py313}
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 28f2bddf60da27d04d840d98774806e94182a487
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Reconstruct the reader patch on GitHub's proposed merge for 227
+        run: |
+          base=$(git rev-parse HEAD^)
+          test "$base" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          test "$(git rev-parse HEAD)" = 28f2bddf60da27d04d840d98774806e94182a487
+          git fetch --no-tags https://github.com/pyranges/pyranges1.git refs/pull/227/merge
+          test "$(git rev-parse FETCH_HEAD)" = 2f6c45a4a971d90e717b0643f9323aa421d24930
+          test "$(git rev-parse FETCH_HEAD^1)" = "$base"
+          test "$(git rev-parse FETCH_HEAD^2)" = 2deb23f50a0675fddd1a94c66845e5b99cec5779
+          git diff --exit-code "$base" FETCH_HEAD -- pyranges1/readers.py tests/unit/test_readers.py
+          git restore --source=FETCH_HEAD --staged --worktree -- .
+          git restore --source=HEAD --staged --worktree -- pyranges1/readers.py tests/unit/test_readers.py
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          def read(ref,path):
+              return subprocess.check_output(['git','show',ref+':'+path]).decode()
+          def note(ref,path):
+              text=read(ref,path)
+              assert text.count('# Unreleased\n')==1
+              block=text.split('# Unreleased\n',1)[1].split('\n\n',1)[0]
+              assert block.startswith('- ') and '\n' not in block
+              assert text.replace('# Unreleased\n'+block+'\n\n','')==read('HEAD^',path)
+              return block
+          entries=[note(ref,'CHANGELOG.txt') for ref in ('FETCH_HEAD','HEAD')]
+          assert 'extend_orfs' in entries[0] and 'read_gff3' in entries[1]
+          for path in ['README.md','CHANGELOG.txt']:
+              assert entries==[note(ref,path) for ref in ('FETCH_HEAD','HEAD')]
+              text=read('FETCH_HEAD',path).replace('# Unreleased\n','# Unreleased\n'+entries[1]+'\n')
+              assert all(text.count(entry)==1 for entry in entries)
+              assert text.replace(entries[0]+'\n','')==read('HEAD',path)
+              Path(path).write_text(text)
+          print('CONTROL both notes present once in both documents, releases unchanged')
+          PY
+          git add README.md CHANGELOG.txt
+          git diff --cached --check FETCH_HEAD
+          git diff --cached --stat FETCH_HEAD
+          test "$(git diff --cached --name-only FETCH_HEAD | wc -l | tr -d ' ')" = 4
+          git diff --exit-code HEAD -- pyranges1/readers.py tests/unit/test_readers.py
+          git diff --exit-code FETCH_HEAD -- . ':!pyranges1/readers.py' ':!tests/unit/test_readers.py' ':!CHANGELOG.txt' ':!README.md'
+          echo "MERGE $(git write-tree)"
+      - name: Build upstream CI backends and prepare tox
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          export PIP_FIND_LINKS="$RUNNER_TEMP/backend-wheels"
+          echo "PIP_FIND_LINKS=$PIP_FIND_LINKS" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+          tox --notest -e ${{ matrix.env }}
+      - name: Compare both entry points with the unmodified reader
+        run: |
+          .tox/${{ matrix.env }}/bin/python -u - <<'PY'
+          import sys, types, subprocess, platform, gzip, tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as candidate
+          parent=types.ModuleType('pyranges1.parent_readers')
+          parent.__package__='pyranges1'
+          sys.modules[parent.__name__]=parent
+          src='pyranges1/readers.py'
+          assert Path(candidate.__file__).resolve()==Path(src).resolve()
+          exec(compile(subprocess.check_output(['git','show','FETCH_HEAD:'+src]),'parent_readers.py','exec'),parent.__dict__)
+          print('ENV',platform.platform(),platform.python_version(),pd.__version__)
+          raw=gzip.decompress(Path('pyranges1/data/ncbi.gff.gz').read_bytes())
+          assert b'##FASTA' not in raw
+          count=sum(bool(row.strip()) and not row.startswith(b'#') for row in raw.splitlines())
+          print('INPUT ncbi.gff.gz',count,'features',len(raw),'bytes')
+          assert count>2
+          checks=0
+          with tempfile.TemporaryDirectory() as root:
+              for zipped in (False,True):
+                  path=Path(root)/('ncbi.gff3.gz' if zipped else 'ncbi.gff3')
+                  for tail in (b'', b'##FASTA\n>example\nACGT\n'):
+                      for newline in [b'\n',b'\r\n']:
+                          data=(raw.rstrip(b'\r\n')+b'\n'+tail).replace(b'\r\n',b'\n').replace(b'\n',newline)
+                          path.write_bytes(gzip.compress(data,mtime=0) if zipped else data)
+                          for api in ('read_gff3','read_gff'):
+                              for n in [1,2,count-1,count,count+1,None]:
+                                  x,y=[getattr(mod,api)(path,nrows=n) for mod in (parent,candidate)]
+                                  pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+                                  assert len(y)==(count if n is None else min(n,count))
+                                  checks+=1
+          print('RESULT',checks,'equal GFF3 reads including exact dtypes, categories and row counts')
+          PY
+      - name: Run the upstream test and lint commands on the combined tree
+        if: success() || failure()
+        run: tox -e ${{ matrix.env }} --skip-pkg-install -- tests/oracle
