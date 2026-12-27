@@ -1,0 +1,122 @@
+name: Measure GFF3 previews at limits above and below the feature count
+on:
+  push:
+    branches: ['verify/gff3-limits-2317243']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 23172431e2fefa921c0b8f84db7dd280bbe73744
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 23172431e2fefa921c0b8f84db7dd280bbe73744
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare GFF3 reader outputs and elapsed times
+        if: success() || failure()
+        run: |
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/sample_data/raw/yeast_gbk/NC_001133.gbk.gff -o yeast.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/tests/data/maker_dmel_example/dpp_contig.maker.output/dpp_contig_datastore/05/1F/contig-dpp-500-500/contig-dpp-500-500.gff -o fly.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/tests/data/au9_scaffold_subset_sync.gff3 -o sync.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/tests/data/au9_scaffold_subset.gff3 -o nosync.raw
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.raw
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          import io, itertools, random, re
+          rng=random.Random(2)
+          original=new._gff3_records_before_fasta
+          def bounded(path,nrows=None):
+              if nrows is None or nrows<=0:return original(path,nrows)
+              with path.open('rb') as f:
+                  compressed=f.read(2)==b'\x1f\x8b'
+              opener=gzip.open if compressed else open
+              with opener(path,'rb') as f:
+                  count=0
+                  while True:
+                      size=min(1<<20,max(8192,(nrows-count)*128))
+                      data=f.read(size)
+                      if len(data)<size and b'##FASTA' not in data:
+                          return None
+                      if not data.endswith(b'\n'):
+                          data+=f.readline()
+                      for line in io.BytesIO(data):
+                          if line[0]==35:
+                              if line.startswith(b'##FASTA'):return count
+                          elif not line.isspace():
+                              count+=1
+                              if count==nrows:return None
+          def larger_buffer(path,nrows=None):
+              if nrows is None or nrows<=0:return original(path,nrows)
+              with path.open('rb') as f:
+                  compressed=f.read(2)==b'\x1f\x8b'
+              opener=gzip.open if compressed else open
+              with opener(path,'rb') as f:
+                  count=0
+                  for line in io.BufferedReader(f,buffer_size=262144) if compressed else f:
+                      if line[0]==35:
+                          if line.startswith(b'##FASTA'):return count
+                      elif not line.isspace():
+                          count+=1
+                          if count==nrows:return None
+          def baseline(path,nrows):
+              x=old._gff3_records_before_fasta(path)
+              return x if x is not None and x<nrows else None
+          def sample(path,n,full):
+              options=(baseline,original,larger_buffer,bounded)
+              expected=old.read_gff3(path,nrows=n) if full else baseline(path,n)
+              times={fn:[] for fn in options}
+              for epoch in range(9):
+                  items=list(options)
+                  rng.shuffle(items)
+                  for fn in items:
+                      new._gff3_records_before_fasta=fn
+                      t=time.perf_counter_ns()
+                      out=new.read_gff3(path,nrows=n) if full else fn(path,n)
+                      elapsed=(time.perf_counter_ns()-t)/1e6
+                      if full:check(expected,out)
+                      else:assert out==expected,(path,n,fn,out,expected)
+                      if epoch:times[fn].append(elapsed)
+              print('RESULT','read' if full else 'scan',path,n,*[round(statistics.median(seq),4)for seq in times.values()])
+              new._gff3_records_before_fasta=original
+          for label,rows in [('yeast',437),('fly',127),('sync',9999),('nosync',9999),('dmel',49981)]:
+              raw=Path(label+'.raw').read_bytes()
+              for ext in ['.gff3','.gff3.gz']:
+                  p=Path(label+ext)
+                  store(p,raw)
+                  for n in (1,rows//2,rows+1):
+                      sample(p,n,False)
+                      if label in ('sync','dmel'):sample(p,n,True)
+          print('CONTROL four variants, all limits matched')
+          PY
