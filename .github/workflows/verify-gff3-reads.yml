@@ -1,0 +1,118 @@
+name: Check GFF3 previews against JBrowse annotations and embedded FASTA
+on:
+  push:
+    branches: ['verify/gff3-jbrowse-2317243']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 23172431e2fefa921c0b8f84db7dd280bbe73744
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 23172431e2fefa921c0b8f84db7dd280bbe73744
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare GFF3 reader outputs and elapsed times
+        if: success() || failure()
+        run: |
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/sample_data/raw/yeast_gbk/NC_001133.gbk.gff -o yeast.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/tests/data/maker_dmel_example/dpp_contig.maker.output/dpp_contig_datastore/05/1F/contig-dpp-500-500/contig-dpp-500-500.gff -o fly.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/tests/data/au9_scaffold_subset_sync.gff3 -o sync.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/tests/data/au9_scaffold_subset.gff3 -o nosync.raw
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          import random
+          rng=random.Random(314159)
+          def signature(df):
+              return list(zip(df.Chromosome.astype(str),df.Feature.astype(str),df.Start,df.End,df.Strand.astype(str)))
+          def read_outcome(m,entry,path,n):
+              try:
+                  return getattr(m,entry)(path,nrows=n)
+              except (ValueError,StopIteration,IndexError,KeyError) as e:
+                  return type(e).__name__,str(e)
+          def reference(data):
+              items=[]
+              for l in data.decode().splitlines():
+                  if l.startswith('##FASTA'):
+                      break
+                  if l.startswith('#') or not l.strip():
+                      continue
+                  fields=l.split('\t')
+                  assert len(fields)==9
+                  items.append((fields[0],fields[2],int(fields[3])-1,int(fields[4]),fields[6]))
+              return items
+          cases=0
+          errors=[]
+          for label,nfeatures,fasta in [('yeast',437,True),('fly',127,True),('sync',9999,False),('nosync',9999,False)]:
+              raw=Path(label+'.raw').read_bytes()
+              ref=reference(raw)
+              assert len(ref)==nfeatures and (b'##FASTA' in raw)==fasta
+              print('INPUT',label,nfeatures,len(raw),raw.find(b'##FASTA'),raw.count(b'\n#'))
+              for ext in ['.gff3','.gff3.gz']:
+                  p=Path(label+ext)
+                  store(p,raw)
+                  for n in [0,1,2,nfeatures//2,nfeatures-1,nfeatures,nfeatures+1,None]:
+                      for entry in ['read_gff3','read_gff']:
+                          a,b=[read_outcome(m,entry,p,n) for m in (old,new)]
+                          if isinstance(a,tuple):
+                              assert a==b,(label,entry,n,a,type(b))
+                              print('ERROR_PARITY',label,ext,n,entry,a[0])
+                              if n!=0:errors.append((label,ext,n,entry,a[0]))
+                          else:
+                              check(a,b)
+                              got=signature(b)
+                              if got!=ref[:n]:
+                                  print('ORACLE_DIFFERENCE',label,entry,n,len(got),len(ref[:n]),next((i for i,(x,y)in enumerate(zip(got,ref[:n])) if x!=y),None))
+                                  errors.append((label,ext,n,entry,'oracle'))
+                          cases+=1
+                  print('CONTROL',p,'cases',cases)
+                  if any(x[0]==label for x in errors):continue
+                  for n in [1,nfeatures//2,nfeatures+1,None]:
+                      want=old.read_gff3(p,nrows=n)
+                      check(want,new.read_gff3(p,nrows=n))
+                      runs={old:[],new:[]}
+                      orders=[(old,new),(new,old)]*6
+                      rng.shuffle(orders)
+                      for pair in orders:
+                          for m in pair:
+                              t=time.perf_counter_ns()
+                              df=m.read_gff3(p,nrows=n)
+                              runs[m].append((time.perf_counter_ns()-t)/1e6)
+                              check(want,df)
+                      a,b=map(statistics.median,runs.values())
+                      print('RESULT',p,n,len(want),round(a,4),round(b,4),round(a/b,3),sum(x>y for x,y in zip(*runs.values())))
+          print('CONTROL all comparisons',cases,'unexpected problems',len(errors))
+          assert cases==128 and not errors,errors[:8]
+          PY
