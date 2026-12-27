@@ -1,0 +1,90 @@
+name: Check GFF3 previews and gzip trailer errors
+on:
+  push:
+    branches: ['verify/gff3-read-errors-c557f57']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          git show HEAD^:pyranges1/readers.py > pyranges1/before_readers.py
+      - name: Compare reads and errors before and after the requested prefix
+        run: |
+          python -u - <<'PY'
+          import gzip, platform, importlib.metadata as meta
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new, before_readers as old
+
+          print("ENV",platform.python_version(),pd.__version__,meta.version('pyarrow'),meta.version('gtfreader'))
+          for mod in [old,new]:
+              assert Path(mod.__file__).resolve().parent == Path('pyranges1').resolve()
+          raw = b'##gff-version 3\n'+b''.join(f'chr1\tsrc\tgene\t{i+1}\t{i+10}\t.\t+\t.\tID=g{i}\n'.encode() for i in range(50000))
+          assert len(raw)>2**20
+          file=Path('probe.gff3.gz')
+          def result(mod,entry,n,arrow):
+              with patch.object(mod,'_pyarrow_csv',wraps=mod._pyarrow_csv if arrow else lambda:None):
+                  try:
+                      return getattr(mod,entry)(file,nrows=n)
+                  except (OSError,EOFError,ValueError) as exc:
+                      return type(exc).__name__
+          def verdict(frame):
+              return frame if isinstance(frame,str) else len(frame)
+          def check(frame,ref):
+              if not isinstance(frame,str):
+                  pd.testing.assert_frame_equal(frame,ref,check_exact=True,check_categorical=True)
+          def broken(buf):
+              return buf[:-8]+bytes([buf[-8]^1])+buf[-7:]
+          # Include a suffix after the last requested record, both with and without a directive.
+          for name,data,count in [
+              ('features',raw,50000),
+              ('short',raw[:raw.index(b'\n',raw.index(b'ID=g9'))+1],10),
+              ('large_fasta',raw[:raw.index(b'\n',raw.index(b'ID=g9'))+1]+b'##FASTA\n>chr1\n'+(b'N'*80+b'\n')*50000,10),
+              ('larger_fasta',raw[:raw.index(b'\n',raw.index(b'ID=g9'))+1]+b'##FASTA\n>chr1\n'+(b'N'*80+b'\n')*240000,10)]:
+              zipped=gzip.compress(data,mtime=0)
+              print('INPUT',name,len(data),len(zipped),count)
+              for n,arrow in [(1,False),(count+1,False),(None,False),(None,True)]:
+                  file.write_bytes(zipped)
+                  reference=result(old,'read_gff3',n,arrow)
+                  assert not isinstance(reference,str) and len(reference)==min(n or count,count)
+                  assert reference['ID'].tolist()==[f'g{i}'for i in range(len(reference))]
+                  for kind,buf in [('clean',zipped),('crc',broken(zipped)),('truncated',zipped[:-6])]:
+                      file.write_bytes(buf)
+                      outcomes=[]
+                      for entry in ('read_gff3','read_gff'):
+                          x,y=[result(m,entry,n,arrow) for m in (old,new)]
+                          if kind=='clean':
+                              assert not isinstance(x,str) and not isinstance(y,str)
+                          check(x,reference)
+                          check(y,reference)
+                          outcomes.append((verdict(x),verdict(y)))
+                      assert outcomes[0]==outcomes[1],outcomes
+                      if kind!='clean':
+                          print('RESULT',name,n,arrow,kind,'old/new',outcomes[0])
+              print('CONTROL',name,'both readers agree on all successful frames')
+          # A corrupt first member must still fail for nrows=1, even with a valid large tail.
+          first=raw.index(b'\n',raw.index(b'ID=g9'))+1
+          file.write_bytes(broken(gzip.compress(raw[:first],mtime=0))+gzip.compress(raw[first:],mtime=0))
+          for mod in (old,new):
+              for entry in ('read_gff3','read_gff'):
+                  v=result(mod,entry,1,False)
+                  print('CONTROL damaged first member',mod.__name__,entry,verdict(v))
+                  assert v=='BadGzipFile'
+          PY
