@@ -1,0 +1,102 @@
+name: Check BGZF boundaries on pandas without pyarrow
+on:
+  push:
+    branches: ['verify/gff3-bgzf-c557f57']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        pandas: ['2.3.3','3.1.2']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and verify base and current modules
+        run: |
+          test "$(git rev-parse HEAD)" = c557f574b1155dd68a8c3df8c0cd0c3fd49f193b
+          test "$(git rev-parse HEAD^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^ HEAD
+          python -m pip install -e . "pandas==${{ matrix.pandas }}" pytest pysam
+          python -m pip check
+          git show HEAD^:pyranges1/readers.py > pyranges1/before_readers.py
+      - name: Run reader tests without the optional Arrow dependencies
+        run: python -m pytest -q --tb=short tests/unit/test_readers.py
+      - name: Compare preview and full reads, including a directive split across BGZF blocks
+        if: success() || failure()
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          from pathlib import Path
+          import importlib.util, platform, gzip, zlib, time, statistics
+          import pandas as pd, pysam, numpy as np
+          from pyranges1 import readers as new, before_readers as old
+          assert importlib.util.find_spec("pyarrow") is None
+          print("ENV",platform.python_version(),pd.__version__,np.__version__,pysam.__version__,"no pyarrow")
+          for mod in [old,new]:
+              assert Path(mod.__file__).resolve().parent == Path("pyranges1").resolve()
+              assert mod._pyarrow_csv() is None
+          def equal(a,b):
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          p=Path("small.gff3.gz")
+          marker=b"##FASTA"
+          count=0
+          for nl in [b"\n",b"\r\n"]:
+              for header in [b"##gff-version 3",b"# annotation"]:
+                  prefix=nl.join([header,b"",b"# embedded ##FASTA in a comment",b"chr1\ttest\tgene\t1\t3\t.\t+\t.\tID=g1",b"###",b"",b"chr2\ttest\tgene\t9\t10\t.\t-\t.\tID=g2",b""])
+                  for split in range(1,len(marker)):
+                      left=prefix+marker[:split]
+                      right=marker[split:]+nl+b">chr1"+nl+b"NNN"
+                      with pysam.BGZFile(str(p),"wb") as out:
+                          out.write(left)
+                          out.flush()
+                          out.write(right)
+                      buf=p.read_bytes()
+                      assert buf[12:14]==b"BC"
+                      part=zlib.decompressobj(31)
+                      assert part.decompress(buf)==left and part.unused_data
+                      assert gzip.decompress(buf)==left+right
+                      assert old._gff3_records_before_fasta(p)==new._gff3_records_before_fasta(p)==2
+                      for n in (1,2,3,None):
+                          for entry in ("read_gff3","read_gff"):
+                              a=getattr(old,entry)(p,nrows=n)
+                              b=getattr(new,entry)(p,nrows=n)
+                              equal(a,b)
+                              assert list(b["ID"])==["g1","g2"][:n] and list(b["Start"])==[0,8][:n]
+                              count+=1
+          print("CONTROL",count,"matched frames, LF and CRLF, with or without version header, 6 verified BGZF splits, limits 1/2/3/None, both public entry points")
+          p=Path("dmel.gff3.gz")
+          source=Path('dmel.gff3').read_bytes()
+          assert len(source)==9023416 and marker not in source
+          pysam.tabix_compress("dmel.gff3",str(p),force=True)
+          assert gzip.decompress(p.read_bytes())==source
+          print("INPUT BGZF",p.stat().st_size,len(source))
+          full=old.read_gff3(p)
+          assert len(full)==49981
+          for n in (1,1000,45000,None):
+              want=old.read_gff3(p,nrows=n)
+              assert len(want)==(n or 49981)
+              equal(want,new.read_gff3(p,nrows=n))
+              equal(want,new.read_gff(p,nrows=n))
+              times=[[],[]]
+              for r in range(8):
+                  for k in (r%2,1-r%2):
+                      mod=(old,new)[k]
+                      start=time.perf_counter()
+                      df=mod.read_gff3(p,nrows=n)
+                      dt=time.perf_counter()-start
+                      times[k].append(dt*1000)
+                      equal(want,df)
+                      del df
+              a,b=map(statistics.median,times)
+              print("RESULT",n,"rows, median ms",round(a,3),round(b,3),"speedup",round(a/b,3))
+          PY
