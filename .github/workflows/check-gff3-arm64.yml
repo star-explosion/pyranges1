@@ -1,0 +1,78 @@
+name: Check GFF3 sample and upstream tests on macOS 15 ARM64 with Python 3.12
+on:
+  push:
+    branches: ['verify/gff3-arm64-macos15-312-28f2bdd']
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 28f2bddf60da27d04d840d98774806e94182a487
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          uname -m
+          python --version
+          git log -2 --format=%H
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          test "$(git rev-parse HEAD)" = 28f2bddf60da27d04d840d98774806e94182a487
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          test "$(uname -m)" = arm64
+          sw_vers
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          export PIP_FIND_LINKS="$RUNNER_TEMP/backend-wheels"
+          echo "PIP_FIND_LINKS=$PIP_FIND_LINKS" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+          tox --notest -e py312
+      - name: Compare both entry points with the unmodified reader
+        run: |
+          .tox/py312/bin/python -u - <<'PY'
+          import sys, types, subprocess, platform, gzip, tempfile
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as candidate
+          parent=types.ModuleType('pyranges1.parent_readers')
+          parent.__package__='pyranges1'
+          sys.modules[parent.__name__]=parent
+          src='pyranges1/readers.py'
+          assert Path(candidate.__file__).resolve()==Path(src).resolve()
+          exec(compile(subprocess.check_output(['git','show','HEAD^:'+src]),'parent_readers.py','exec'),parent.__dict__)
+          print('ENV',platform.platform(),platform.python_version(),pd.__version__)
+          raw=gzip.decompress(Path('pyranges1/data/ncbi.gff.gz').read_bytes())
+          assert b'##FASTA' not in raw
+          count=sum(bool(row.strip()) and not row.startswith(b'#') for row in raw.splitlines())
+          print('INPUT ncbi.gff.gz',count,'features',len(raw),'bytes')
+          assert count>2
+          checks=0
+          with tempfile.TemporaryDirectory() as root:
+              for zipped in (False,True):
+                  path=Path(root)/('ncbi.gff3.gz' if zipped else 'ncbi.gff3')
+                  for tail in (b'', b'##FASTA\n>example\nACGT\n'):
+                      for newline in [b'\n',b'\r\n']:
+                          data=(raw.rstrip(b'\r\n')+b'\n'+tail).replace(b'\r\n',b'\n').replace(b'\n',newline)
+                          path.write_bytes(gzip.compress(data,mtime=0) if zipped else data)
+                          for api in ('read_gff3','read_gff'):
+                              for n in [1,2,count-1,count,count+1,None]:
+                                  x,y=[getattr(mod,api)(path,nrows=n) for mod in (parent,candidate)]
+                                  pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+                                  assert len(y)==(count if n is None else min(n,count))
+                                  checks+=1
+          print('RESULT',checks,'equal GFF3 reads including exact dtypes, categories and row counts')
+          PY
+      - name: Run upstream checks with the standalone submission
+        if: success() || failure()
+        run: tox -e py312 --skip-pkg-install -- tests/oracle
