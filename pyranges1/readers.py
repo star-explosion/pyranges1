@@ -15,6 +15,7 @@ from pyranges1.core.remote import _is_url, _local_copy
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
     from types import ModuleType
+    from typing import BinaryIO
 
     import pyarrow as pa
 
@@ -866,6 +867,7 @@ def read_gff(
 
     nrows : int, default None
         Number of rows to read. Default None, i.e. all.
+        A GFF3 preview can stop before reaching a damaged gzip trailer.
 
     duplicate_attr : bool, default False
         Passed to `read_gtf` when the file is read as GTF; ignored for GFF3.
@@ -918,6 +920,7 @@ def read_gff3(
 
     nrows : int, default None
         Number of rows to read. Default None, i.e. all.
+        A GFF3 preview can stop before reaching a damaged gzip trailer.
 
     storage_options : dict, optional
         Options for the filesystem when `f` is a URL, as fsspec takes them (credentials,
@@ -975,7 +978,7 @@ def read_gff3(
     else:
         # Records end where a ##FASTA section begins; its sequence lines are not
         # features. (They also send the pyarrow path here.)
-        fasta_at = _gff3_records_before_fasta(path)
+        fasta_at = _gff3_records_before_fasta(path, nrows)
         if fasta_at is not None:
             nrows = fasta_at if nrows is None else min(nrows, fasta_at)
         df_iter = pd.read_csv(
@@ -1011,32 +1014,68 @@ def read_gff3(
     return ensure_pyranges(df)
 
 
-def _gff3_records_before_fasta(path: Path) -> int | None:
-    """Count the records before a ``##FASTA`` line; None when there is none.
+_GFF3_PLAIN_BLOCK_SIZE = 1 << 20
+# Preserve the original read-ahead on full reads, including gzip trailer checks.
+_GFF3_GZIP_BLOCK_SIZE = 1 << 24
 
-    Most GFF3 files have no FASTA section, and a byte search says so without
-    parsing lines; only a file that has one is read line by line.
+
+def _gff3_records_before_fasta(path: Path, nrows: int | None = None) -> int | None:
+    """Count records if a ``##FASTA`` section starts before the requested limit.
+
+    For a preview, stop as soon as we have enough records. For a full read,
+    search for the marker in blocks first so files without a FASTA section
+    need no Python loop over lines.
     """
     import gzip
+
+    if nrows == 0:
+        return None
 
     with path.open("rb") as fh:
         compressed = fh.read(2) == b"\x1f\x8b"
     opener = gzip.open if compressed else open
+    if nrows is None:
+        with opener(path, "rb") as fh:
+            tail = b""
+            block_size = _GFF3_GZIP_BLOCK_SIZE if compressed else _GFF3_PLAIN_BLOCK_SIZE
+            while chunk := fh.read(block_size):
+                # Only the first six bytes can finish a marker from the previous block.
+                found = b"##FASTA" in chunk or b"##FASTA" in tail + chunk[:6]
+                tail = chunk[-6:]
+                del chunk
+                if found:
+                    break
+            else:
+                return None
     with opener(path, "rb") as fh:
-        tail = b""
-        while chunk := fh.read(1 << 24):
-            if b"##FASTA" in tail + chunk:
-                break
-            tail = chunk[-6:]
-        else:
-            return None
+        return _count_gff3_records(fh, nrows)
+
+
+def _count_gff3_records(fh: "BinaryIO", nrows: int | None) -> int | None:
+    """Stop at the first FASTA directive or the requested record count."""
+    import io
+
+    # Estimate 128 bytes per feature only to size the read, never to count records.
+    size = _GFF3_PLAIN_BLOCK_SIZE
+    if nrows is not None:
+        size = min(size, max(8192, int(nrows) * 128))
+
     records = 0
-    with opener(path, "rb") as fh:
-        for line in fh:
-            if line.startswith(b"##FASTA"):
-                return records
-            if line.strip() and not line.startswith(b"#"):
+    while block := fh.read(size):
+        # At EOF there is no need to count the last block unless it contains FASTA.
+        if len(block) < size and b"##FASTA" not in block:
+            return None
+        for line in io.BytesIO(block):
+            # Complete a split line only if the scan actually reaches it.
+            if not line.endswith(b"\n"):
+                line += fh.readline()
+            if line[0] == _HASH:
+                if line.startswith(b"##FASTA"):
+                    return records
+            elif not line.isspace():
                 records += 1
+                if records == nrows:
+                    return None
     return None
 
 
