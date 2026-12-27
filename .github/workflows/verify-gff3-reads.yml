@@ -1,0 +1,48 @@
+name: Verify final GFF3 submission including release notes
+on:
+  push:
+    branches: ['verify/gff3-unreleased-79169a4']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 23172431e2fefa921c0b8f84db7dd280bbe73744
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Verify release notes and compare sources with the benchmarked commit
+        run: |
+          set -eu
+          git diff --check HEAD^ HEAD
+          git diff --exit-code 79169a49314f3cab96cedd0e940a257801f6c419 HEAD -- . ':!README.md' ':!CHANGELOG.txt'
+          python - <<'PY'
+          from pathlib import Path
+          note = '# Unreleased\n- For GFF3 files, `read_gff3` and `read_gff` stop scanning for `##FASTA` after `nrows` records. Small previews of large files are faster and may leave a damaged gzip trailer unread.\n\n'
+          for name in ['CHANGELOG.txt','README.md']:
+              assert Path(name).read_text().count(note)==1
+          PY
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 23172431e2fefa921c0b8f84db7dd280bbe73744
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
