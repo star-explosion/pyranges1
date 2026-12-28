@@ -1,0 +1,127 @@
+name: Compare GFF previews across simultaneous BGZF and pandas boundaries
+on:
+  push:
+    branches: ['verify/gff3-bgzf-c918b8a']
+permissions:
+  contents: read
+jobs:
+  bgzf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {py: '3.12', pd: '2.3.3'}
+          - {py: '3.13', pd: '3.1.2'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install and verify source
+        run: |
+          test "$(git rev-parse HEAD)" = c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          test "$(git rev-parse HEAD^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^ HEAD
+          python -m pip install -e . pysam pyarrow 'pandas==${{ matrix.pd }}'
+          python -m pip check
+      - name: Test every FASTA marker split and time BGZF previews of a fly annotation
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gc, gzip, importlib.metadata as md, platform, statistics, struct, subprocess, sys, time, types, zlib
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd, pysam
+          from pyranges1 import readers as new
+          old=types.ModuleType('pyranges1.reference_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          source=subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(source,'reference_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:md.version(k) for k in ['pandas','pyarrow','pysam','pyranges1']})
+          def compare(a,b):
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          def blocks(file,raw):
+              encoded=file.read_bytes()
+              starts=[]
+              pos=decoded=0
+              while pos<len(encoded):
+                  assert encoded[pos+12:pos+16]==b'BC\x02\x00'
+                  size=struct.unpack_from('<H',encoded,pos+16)[0]+1
+                  chunk=zlib.decompress(encoded[pos:pos+size],wbits=31)
+                  starts.append(decoded)
+                  assert raw[decoded:decoded+len(chunk)]==chunk
+                  decoded+=len(chunk)
+                  pos+=size
+              assert pos==len(encoded) and decoded==len(raw)
+              return starts
+          def watch(self,size=-1):
+              start=self._source.tell()
+              chunk=read(self,size)
+              if chunk or self.at_fasta:
+                  spans.append((start,self._source.tell(),self.at_fasta))
+              return chunk
+          read=new._Gff3Preview.read
+          boundary=1<<18
+          pairs=observed=0
+          for ending in (b'\n',b'\r\n'):
+              for n in range(8):
+                  head=ending.join([b'##gff-version 3',b'# contains ##FASTA in a comment',b'chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID=g1',b'chr1\tsrc\tgene\t30\t40\t.\t+\t.\tID=g2',b''])
+                  prefix=head+b'#'+b'x'*(boundary-n-len(head)-1-len(ending))+ending
+                  raw=prefix+b'##FASTA'+ending+b'>chr1'+ending+b'ACGT'*10+ending
+                  assert raw[boundary-n:boundary-n+7]==b'##FASTA'
+                  file=Path('two.gff.gz' if n%2 else 'two.gff3.gz')
+                  with pysam.BGZFile(str(file),'wb') as stream:
+                      stream.write(raw[:boundary])
+                      stream.flush()
+                      stream.write(raw[boundary:])
+                  assert boundary in blocks(file,raw)
+                  for method in ('read_gff3','read_gff'):
+                      for limit in (1,2,3,None):
+                          ref=getattr(old,method)(file,nrows=limit)
+                          spans=[]
+                          with patch.object(new._Gff3Preview,'read',watch),patch.object(new._Gff3Preview,'read1',watch):
+                              actual=getattr(new,method)(file,nrows=limit)
+                          compare(ref,actual)
+                          assert list(actual.ID)==['g1','g2'][:limit]
+                          assert list(actual.Start)==[9,29][:limit]
+                          if limit==3:
+                              print('BOUNDARY',repr(ending),n,method,spans[:4])
+                              if any(end==boundary for _,end,_ in spans) and any(start==boundary for start,_,_ in spans):
+                                  observed+=1
+                          if limit is None:assert not spans
+                          pairs+=1
+          print('MATCH simulated BGZF',pairs,'pairs, pandas reads on both sides',observed)
+          assert pairs==128 and observed>=24
+          raw=Path('dmel.gff3').read_bytes()
+          file=Path('dmel.gff3.gz')
+          pysam.tabix_compress('dmel.gff3',str(file),force=True)
+          offsets=blocks(file,raw)
+          print('INPUT',len(raw),file.stat().st_size,len(offsets))
+          assert len(offsets)>100
+          for method in ('read_gff3','read_gff'):
+              for n in (1000,60000):
+                  fns=[getattr(m,method) for m in (old,new)]
+                  ref=fns[0](file,nrows=n)
+                  assert len(ref)==min(49981,n),len(ref)
+                  times=[[],[]]
+                  for r in range(10):
+                      for j in (r%2,1-r%2):
+                          gc.collect()
+                          t=time.perf_counter_ns()
+                          a=fns[j](file,nrows=n)
+                          dt=(time.perf_counter_ns()-t)/1e6
+                          compare(a,ref)
+                          del a
+                          if r>=2:times[j].append(dt)
+                  x,y=map(statistics.median,times)
+                  print('RESULT',method,n,'median ms',round(x,3),round(y,3),'saved %',round(100*(1-y/x),2),'wins',sum(i>j for i,j in zip(*times)),'/8')
+                  print('SAMPLES',method,n,[[round(t,3)for t in a]for a in times])
+          PY
