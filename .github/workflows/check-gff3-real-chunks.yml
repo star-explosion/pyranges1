@@ -1,0 +1,110 @@
+name: Validate GFF previews across chunks on two AUGUSTUS fixtures
+on:
+  push:
+    branches: ['verify/gff3-real-chunks-2910927']
+permissions:
+  contents: read
+jobs:
+  prefixes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare both readers with the original coordinates and attribute presence
+        run: |
+          set -eu
+          url=https://raw.githubusercontent.com/Gaius-Augustus/Augustus/66fd773c1c0de114d0e6f1eca5f4cc4828d8909b
+          curl -fsSL --retry 3 "$url/examples/chr2L/hints.gff" -o hints.gff
+          curl -fsSL --retry 3 "$url/auxprogs/utrrnaseq/input/human-chr19/repeats.gff" -o repeats.gff
+          python -u - <<'PY'
+          import gzip, sys, time, statistics, platform, subprocess, types, os
+          from pathlib import Path
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),pd.__version__,new.__file__)
+          def compare(path,n,ref,timed=False):
+              total=min(n,len(ref))
+              frames=[None,None]
+              samples=[[],[]]
+              for k in range(7 if timed else 1):
+                  for side in ([0,1] if k%2==0 else [1,0]):
+                      frames[side]=None
+                      start=time.perf_counter_ns()
+                      frame=(old,new)[side].read_gff3(path,nrows=n)
+                      duration=(time.perf_counter_ns()-start)/1e6
+                      frames[side]=frame
+                      if k:samples[side].append(duration)
+                  pd.testing.assert_frame_equal(*frames,check_exact=True,check_categorical=True,check_index_type=True)
+                  df=pd.DataFrame(frames[1])
+                  assert len(df)==total and df.index.equals(pd.RangeIndex(total))
+                  if k==0:
+                      for col in ('Chromosome','Start','End','Feature'):
+                          assert df[col].tolist()==ref[col].iloc[:total].tolist(),(path,col,n)
+                      for col in ref.columns[4:]:
+                          expect=ref[col].iloc[:total]
+                          if col not in df:
+                              assert expect.isna().all()
+                          else:
+                              assert df[col].isna().equals(expect.isna()),(path,n,col)
+                              assert df[col].dropna().astype(str).equals(expect.dropna().astype(str)),(path,n,col)
+              if timed:
+                  a,b=map(statistics.median,samples)
+                  print('RESULT',path,n,'ms',round(a,3),round(b,3),'saved%',round(100*(1-b/a),1),'wins',sum(x>y for x,y in zip(*samples)),'/6')
+              print('MATCH',path,n,total,len(df.columns),'columns')
+          def reference(raw):
+              rows=[]
+              for line in raw.decode().splitlines():
+                  if not line or line.startswith('#'):continue
+                  ch,_,feature,start,end,_,_,_,attrs=line.split('\t')
+                  attrmap=dict(a.split('=',1) for a in attrs.strip(';').split(';') if '=' in a)
+                  rows.append(dict(Chromosome=ch,Start=int(start)-1,End=int(end),Feature=feature,**attrmap))
+              return pd.DataFrame.from_records(rows)
+          for file,size in [('hints.gff',10552539),('repeats.gff',7591351)]:
+              raw=Path(file).read_bytes()
+              assert len(raw)==size
+              ref=reference(raw)
+              print('INPUT',file,len(ref),ref.isna().sum().to_dict())
+              assert len(ref)>100001
+              for path in (Path(file),Path(file+'.gz')):
+                  if path.suffix=='.gz':path.write_bytes(gzip.compress(raw,mtime=0))
+                  for n in (1000,99999,100000,100001,len(ref)+1):
+                      compare(path,n,ref,n in (1000,100001))
+          print('CONTROL synthetic splice of original records, new attribute and chromosome at 100001, FASTA sentinel only')
+          first=b''.join(Path('hints.gff').read_bytes().splitlines(keepends=True)[:100000])
+          second=b''.join(Path('repeats.gff').read_bytes().splitlines(keepends=True)[:100001])
+          raw=first+second
+          ref=reference(raw)
+          assert len(ref)==200001 and ref.Chromosome.nunique()==2
+          for path in (Path('mixed.gff3'),Path('mixed.gff3.gz')):
+              trailer=b'\n##FASTA\n>ignored\n'
+              if path.suffix=='.gz':
+                  path.write_bytes(b''.join(gzip.compress(s,mtime=0) for s in [first,second+trailer[:5],trailer[5:]]))
+              else:path.write_bytes(raw+trailer)
+              for n in (100000,100001,199999,200000,200001,200002):compare(path,n,ref)
+              before=len(os.listdir('/proc/self/fd'))
+              for _ in range(50):
+                  assert len(new.read_gff3(path,nrows=1))==1
+              after=len(os.listdir('/proc/self/fd'))
+              print('CONTROL',path,'fd count',before,after)
+              assert before==after
+          PY
