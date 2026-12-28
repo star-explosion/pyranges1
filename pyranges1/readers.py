@@ -1,7 +1,9 @@
+import io
 import itertools
 import logging
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, override
 
 import gtfreader
 import numpy as np
@@ -13,7 +15,7 @@ from pyranges1.core.pyranges_helpers import ensure_pyranges
 from pyranges1.core.remote import _is_url, _local_copy
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Generator, Mapping
     from types import ModuleType
 
     import pyarrow as pa
@@ -865,7 +867,8 @@ def read_gff(
         Path to the GFF file, optionally gzip-compressed.
 
     nrows : int, default None
-        Number of rows to read. Default None, i.e. all.
+        Number of rows to read. Default None, i.e. all. For gzipped GFF3,
+        a preview may stop before checking the trailer and miss file corruption.
 
     duplicate_attr : bool, default False
         Passed to `read_gtf` when the file is read as GTF; ignored for GFF3.
@@ -917,7 +920,8 @@ def read_gff3(
         Path to GFF file.
 
     nrows : int, default None
-        Number of rows to read. Default None, i.e. all.
+        Number of rows to read. Default None, i.e. all. A preview can stop
+        before the gzip trailer is read, so it may not detect a damaged file.
 
     storage_options : dict, optional
         Options for the filesystem when `f` is a URL, as fsspec takes them (credentials,
@@ -973,29 +977,28 @@ def read_gff3(
     if table is not None:
         dfs = _gff3_frames_from_arrow(table, chunksize)
     else:
-        # Records end where a ##FASTA section begins; its sequence lines are not
-        # features. (They also send the pyarrow path here.)
-        fasta_at = _gff3_records_before_fasta(path)
-        if fasta_at is not None:
-            nrows = fasta_at if nrows is None else min(nrows, fasta_at)
-        df_iter = pd.read_csv(
-            path,
-            comment="#",
-            sep="\t",
-            header=None,
-            names=names,
-            dtype=dtypes,
-            chunksize=chunksize,
-            nrows=nrows,
-        )
+        with _gff3_source(path, nrows) as (source, limit):
+            df_iter = pd.read_csv(
+                source,
+                comment="#",
+                sep="\t",
+                header=None,
+                names=names,
+                dtype=dtypes,
+                chunksize=chunksize,
+                nrows=limit,
+            )
 
-        dfs = []
-        for df in df_iter:
-            extra = to_rows_gff3(df.Attribute.astype(str))
-            _df = df.drop("Attribute", axis=1)
-            extra = extra.set_index(_df.index)
-            ndf = pd.concat([_df, extra], axis=1, sort=False)
-            dfs.append(ndf)
+            dfs = []
+            for df in df_iter:
+                # With no features before FASTA the original limit is zero, which yields no chunks.
+                if df.empty and isinstance(source, _Gff3Preview) and source.at_fasta:
+                    break
+                extra = to_rows_gff3(df.Attribute.astype(str))
+                _df = df.drop("Attribute", axis=1)
+                extra = extra.set_index(_df.index)
+                ndf = pd.concat([_df, extra], axis=1, sort=False)
+                dfs.append(ndf)
 
     df = pd.concat(dfs, sort=False)
 
@@ -1009,6 +1012,57 @@ def read_gff3(
     _as_sorted_categorical(df, tuple(dtypes))
 
     return ensure_pyranges(df)
+
+
+class _Gff3Preview(io.BufferedIOBase):
+    """Let pandas stop at nrows without scanning the file for a FASTA section first."""
+
+    mode = "rb"
+
+    def __init__(self, source: io.BufferedIOBase) -> None:
+        super().__init__()
+        self._source = source
+        self.at_fasta = False
+        self._tail = b"\n"  # Also match a directive at the start of the file.
+
+    @override
+    def readable(self) -> bool:
+        """Return whether the underlying stream is readable."""
+        return self._source.readable()
+
+    @override
+    def read(self, size: int | None = -1, /) -> bytes:
+        """Stop at a line beginning with ##FASTA, even across two reads."""
+        if self.at_fasta:
+            return b""
+        data = self._source.read(-1 if size is None else size)
+        block = self._tail + data
+        marker = block.find(b"\n##FASTA")
+        if marker == -1:
+            self._tail = block[-7:]
+        else:
+            # A partial directive already passed to pandas is a comment.
+            data = data[: max(0, marker + 1 - len(self._tail))]
+            self.at_fasta = True
+        return data
+
+    read1 = read
+
+
+@contextmanager
+def _gff3_source(path: Path, nrows: int | None) -> "Generator[tuple[Path | _Gff3Preview, int | None], None, None]":
+    """Stream previews of plain and gzipped GFF files. Leave other formats to pandas."""
+    import gzip
+
+    if nrows is not None and path.name.lower().endswith((".gff", ".gff3", ".gff.gz", ".gff3.gz")):
+        with gzip.open(path, "rb") if path.suffix.lower() == ".gz" else path.open("rb") as source:
+            yield _Gff3Preview(source), nrows
+        return
+
+    fasta_at = _gff3_records_before_fasta(path)
+    if fasta_at is not None:
+        nrows = fasta_at if nrows is None else min(nrows, fasta_at)
+    yield path, nrows
 
 
 def _gff3_records_before_fasta(path: Path) -> int | None:
