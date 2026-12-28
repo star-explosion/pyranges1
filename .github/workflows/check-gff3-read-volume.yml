@@ -52,9 +52,9 @@ jobs:
                   path.write_bytes(raw)
           import os
           fd=os.open('/proc/self/io',os.O_RDONLY)
-          def measure(func,*params):
+          def measure(func,*params,**kwargs):
               before=os.pread(fd,4096,0)
-              value=func(*params)
+              value=func(*params,**kwargs)
               after=os.pread(fd,4096,0)
               delta=int(after.split()[1])-int(before.split()[1])-len(before)
               return value,delta
@@ -81,7 +81,7 @@ jobs:
                           measured={before:[],after:[]}
                           for order in [(before,after),(after,before),(before,after)]:
                               for method in order:
-                                  result,count=measure(method,path,n)
+                                  result,count=measure(method,path,nrows=n)
                                   check(expected,result)
                                   measured[method].append(count)
                           x=statistics.median(measured[before])
