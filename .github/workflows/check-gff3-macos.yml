@@ -1,0 +1,40 @@
+name: Check GFF3 preview changes on macOS with upstream Python versions
+on:
+  push:
+    branches: ['verify/gff3-macos-2910927']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          sw_vers
+          uname -m
+          python --version
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
