@@ -295,6 +295,49 @@ def test_read_gff3_reads_a_file_with_a_fasta_section(tmp_path, mode):
     assert pr.read_gff3(path, nrows=1)["ID"].tolist() == ["g1"]
 
 
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+def test_read_gff3_stops_fasta_scan_at_row_limit(tmp_path, compress):
+    contents = "##gff-version 3\n\n" + GFF3_LINE + "# comment\n" + GFF3_LINE + "##FASTA\n>chr1\nACGT\n"
+    path = write(tmp_path, contents, "test.gff3", compress=compress)
+
+    assert readers._gff3_records_before_fasta(path, nrows=1) is None
+    assert readers._gff3_records_before_fasta(path, nrows=3) == 2
+    assert pr.read_gff3(path, nrows=1)["ID"].tolist() == ["g1"]
+    assert pr.read_gff3(path, nrows=3)["ID"].tolist() == ["g1", "g1"]
+
+
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+@pytest.mark.parametrize("split", range(1, 7))
+def test_read_gff3_fasta_across_blocks(tmp_path, monkeypatch, compress, split):
+    path = write(tmp_path, GFF3_LINE + "##FASTA\n>chr1\nACGT\n", "test.gff3", compress=compress)
+    block_size = "_GFF3_GZIP_BLOCK_SIZE" if compress else "_GFF3_PLAIN_BLOCK_SIZE"
+    monkeypatch.setattr(readers, block_size, len(GFF3_LINE) + split)
+    assert readers._gff3_records_before_fasta(path) == 1
+
+
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+@pytest.mark.parametrize("split", range(1, 7))
+def test_read_gff3_preview_across_blocks(tmp_path, compress, split):
+    padding = "#" + "x" * (8192 - len(GFF3_LINE) - split - 2) + "\n"
+    path = write(tmp_path, padding + GFF3_LINE + "##FASTA\n>chr1\nACGT\n", "test.gff3", compress=compress)
+    assert readers._gff3_records_before_fasta(path, nrows=2) == 1
+
+
+def test_read_gff3_preview_long_lines(tmp_path, monkeypatch):
+    padding = " " * 25000
+    contents = "#" + padding + "##FASTA\n" + padding + "\n" + GFF3_LINE + "##FASTA\n"
+    path = write(tmp_path, contents, "long.gff3")
+    with path.open("rb") as fh:
+        readline = fh.readline
+
+        def bounded_readline(size: int = -1) -> bytes:
+            assert size > 0
+            return readline(size)
+
+        monkeypatch.setattr(fh, "readline", bounded_readline)
+        assert readers._count_gff3_records(fh, nrows=2) == 1
+
+
 def test_read_gff3_reads_an_empty_attribute_field(tmp_path, mode):
     path = write(tmp_path, "chr1\tsrc\tgene\t1\t10\t.\t+\t.\t\n" + GFF3_LINE, "test.gff3")
     frame = pr.read_gff3(path)
