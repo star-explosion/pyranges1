@@ -1,0 +1,159 @@
+name: Check streaming FASTA detection during GFF3 previews
+on:
+  push:
+    branches: ['verify/gff3-stream-39bfcbd']
+permissions:
+  contents: read
+jobs:
+  volume:
+    strategy:
+      fail-fast: false
+      matrix:
+        format: [plain, gzip]
+    env:
+      FORMAT: ${{ matrix.format }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 39bfcbd0e91fc90162f9a934cf921d7cd3df4061
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 39bfcbd0e91fc90162f9a934cf921d7cd3df4061
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare a streaming preview to two-pass readers
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          import os, gc
+          print('CPU',next(l for l in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in l))
+          mode=os.environ['FORMAT']
+          path=Path('synthetic.gff3'+('.gz' if mode=='gzip' else ''))
+          total=1_000_000
+          opening=gzip.open(path,'wb',compresslevel=3) if mode=='gzip' else path.open('wb')
+          with opening as data:
+              data.write(b'##gff-version 3\n')
+              for block in range(100):
+                  data.write(b'# test block\n')
+                  data.writelines(f'chr{block//10+1}\ttest\tgene\t{i*10+1}\t{i*10+7}\t.\t+\t.\tID=g{i}\n'.encode() for i in range(block*10000,(block+1)*10000))
+          print('FILE',mode,total,path.stat().st_size)
+
+          import itertools
+          trial=types.ModuleType('pyranges1.trial')
+          trial.__package__='pyranges1'
+          sys.modules[trial.__name__]=trial
+          import textwrap
+          code=text
+          helper=r'''
+          import io
+          import gzip
+          class Preview(io.RawIOBase):
+              def __init__(self, source):
+                  self.source=source
+                  self.tail=b"\n"
+
+              def readable(self):
+                  return True
+
+              def readinto(self, buf):
+                  if self.tail is None:
+                      return 0
+                  data=self.source.read(len(buf))
+                  prefix=len(self.tail)
+                  content=self.tail+data
+                  marker=content.find(b"\n##FASTA")
+                  if marker>=0:
+                      self.tail=None
+                      data=data[:max(0,marker+1-prefix)]
+                  else:
+                      self.tail=content[-7:]
+                  buf[:len(data)]=data
+                  return len(data)
+          '''
+          a=code.index('        fasta_at = _gff3_records_before_fasta(path)')
+          b=code.index('        df_iter = pd.read_csv(',a)
+          e=code.index('\n    df = pd.concat(dfs,',b)
+          replacement='''        from contextlib import nullcontext
+                  if nrows is None:
+                      nrows = _gff3_records_before_fasta(path)
+                      src = nullcontext(path)
+                  else:
+                      src = (gzip.open if path.suffix==".gz" else open)(path,"rb")
+                  with src as handle:
+          '''
+          tail=code[b:e].replace('            path,','            Preview(handle) if handle is not path else path,')
+          assert tail!=code[b:e]
+          exec(compile(code[:a]+replacement+textwrap.indent(tail,'    ')+code[e:]+helper,'trial.py','exec'),trial.__dict__)
+          row=b'chr1\tsrc\tgene\t1\t3\t.\t+\t.\tID=g1\n'
+          sample=Path('check.gff3'+('.gz' if mode=='gzip' else ''))
+          k=0
+          for cut in (8192,262144):
+              for split in range(9):
+                  prefix=b'#'+b'a'*(cut-len(row)-split-2)+b'\n'+row
+                  for end in (b'##FASTA\n>chr1\nACG\n',b'##FASTA',b'# note ##FASTA\n'+row):
+                      store(sample,prefix+end)
+                      for n in (1,2,3):
+                          check(old.read_gff3(sample,nrows=n),trial.read_gff3(sample,nrows=n))
+                          k+=1
+          print('BOUNDARY',k)
+          def compare(file,n,rounds):
+              modules=(old,new,trial)
+              times={k:[] for k in modules}
+              orders=list(itertools.permutations(modules))
+              for i in range(rounds+1):
+                  ref=None
+                  for m in orders[(i-1)%6]:
+                      gc.collect()
+                      start=time.perf_counter_ns()
+                      val=m.read_gff3(file,nrows=n)
+                      ms=(time.perf_counter_ns()-start)/1e6
+                      if i:times[m].append(ms)
+                      if ref is None:ref=val
+                      else:check(ref,val)
+                      del val
+                  assert len(ref)==min(n,limit)
+                  del ref
+              x,y,z=[statistics.median(v)for v in times.values()]
+              print("RESULT",mode,file,n,rounds,*[round(t,3)for t in (x,y,z)],'trial savings',round(100*(1-z/x),1), 'wins',sum(a>b for a,b in zip(times[old],times[trial])))
+              print("RAW",mode,file,n,[[round(t,2) for t in ts]for ts in times.values()])
+          limit=total
+          for n in (1000,100000,500000,900000):
+              compare(path,n,6)
+          raw=Path('dmel.gff3').read_bytes()
+          fly=Path('fly.gff3'+('.gz'if mode=='gzip'else ''))
+          store(fly,raw)
+          limit=49981
+          for n in (1000,10000,25000,45000,60000):
+              compare(fly,n,6)
+          print('MATCH',mode,'three strategies, 9 cases, 7 passes including warmup')
+          PY
