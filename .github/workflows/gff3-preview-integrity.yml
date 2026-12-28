@@ -1,0 +1,359 @@
+name: Verify GFF3 gzip preview boundaries through both public entry points
+on:
+  push:
+    branches: ['verify/gff3-preview-integrity-2910927']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
+  prefixes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare GFF3 reader outputs and elapsed times
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          def outcome(m,path,n):
+              try:
+                  return read(m,path,n)
+              except (ValueError,StopIteration) as exc:
+                  return type(exc),str(exc)
+          row='chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID={};Name=A=B\n'
+          examples=0
+          for compressed in (False,True):
+              test=Path('probe.gff3.gz' if compressed else 'probe.gff3')
+              for nrec in (1,4,17):
+                  body='##gff-version 3\n\n# start\n' + ''.join(row.format(i)+'###\n\n' for i in range(nrec))
+                  for suffix in ('','##FASTA\n>chr1\nACGT\n'):
+                      for ending in ('\n','\r\n'):
+                          store(test,(body+suffix).replace('\n',ending).encode())
+                          for n in [0,1,2,nrec,nrec+1,None]:
+                              a,b=[outcome(m,test,n) for m in [old,new]]
+                              if isinstance(a,tuple):
+                                  assert a==b and n==0,(a,b)
+                              else:
+                                  check(a,b)
+                                  assert len(b)==(nrec if n is None else min(nrec,n))
+                              examples+=1
+          print('CONTROL',examples,'prefix cases identical, including CRLF, blank lines, comments and FASTA')
+          real=Path('pyranges1/data/ncbi.gff.gz')
+          for n in [1,10,1000,None]:
+              check(read(old,real,n),read(new,real,n))
+          print('CONTROL bundled NCBI annotation matches for 4 limits')
+
+          import bz2,lzma
+          row=b"chr1\tsrc\tgene\t1\t3\t.\t+\t.\tID=g1\n"
+          for ext,enc in [('gff',bytes),('gff3',bytes),('GFF3.GZ',gzip.compress),('gff.gz',gzip.compress),('gff3.bz2',bz2.compress),('gff3.xz',lzma.compress),('txt',bytes),('gz',gzip.compress)]:
+              file=Path('case.'+ext)
+              for prefix in (b'',b'##gff-version 3\n',b'# test ##FASTA\n'+b'#'+b'X'*(1<<20)+b'\n'):
+                  for suffix in (b'', b'##FASTA\n>chr1\nCC\n'):
+                      file.write_bytes(enc(prefix+row+suffix))
+                      for n in (0,1,2,None):
+                          a,b=[outcome(m,file,n) for m in (old,new)]
+                          if isinstance(a,tuple): assert a==b,(ext,n,a,b)
+                          else: check(a,b)
+              print('SUFFIX',ext,'OK')
+          for prefix in (b'##gff-version 3\r\n',b'##gff-version 3\n'+b'# comment\n'*60000):
+              for ext,enc in [('gff3',bytes),('gff.gz',gzip.compress)]:
+                  for off in range(8):
+                      file=Path('split.'+ext)
+                      block=(1+len(prefix)//262144)*262144
+                      for note in (b'##FASTA\n>chr1\nNNN\n',b'# far ##FASTA\n'+row):
+                          header=prefix+b'#'+b'a'*(block-len(prefix)-len(row)-off-2)+b'\n'
+                          file.write_bytes(enc(header+row+note))
+                          for n in (1,2,3):
+                              ref=old.read_gff3(file,nrows=n)
+                              check(ref,new.read_gff3(file,nrows=n))
+                              check(ref,new.read_gff(file,nrows=n))
+          print('LONG 384 comparisons passed')
+          for data in (b'',b'##gff-version 3\n',b'##FASTA\n>chr1\nCC\n',b'# before\n##FASTA\n>chr1\nCC\n'):
+              path=Path('empty.gff3')
+              path.write_bytes(data)
+              for n in (0,1,2,None):
+                  a,b=[outcome(m,path,n) for m in (old,new)]
+                  print('EMPTY',len(data),n,type(a),type(b))
+                  assert isinstance(a,tuple)==isinstance(b,tuple)
+                  if isinstance(a,tuple):assert a==b,(data,n,a,b)
+                  else:check(a,b)
+
+          PY
+      - name: Check source formatting and lint
+        if: always()
+        run: |
+          ruff format --diff pyranges1/readers.py
+          ruff check pyranges1/readers.py
+  peers:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {py: '3.12', pd: '2.3.3'}
+          - {py: '3.13', pd: '3.1.2'}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          fetch-depth: 50
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install the reader test dependencies
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow fsspec pyfaidx pybigtools pysam 'pandas==${{ matrix.pd }}'
+      - name: Compare both public APIs with a bad checksum in each member
+        run: |
+          set -eu
+          python -u - <<'PY'
+          import gzip, os, platform, subprocess, sys, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          import pyranges1 as pr
+          from pyranges1 import readers as now
+          old=types.ModuleType('pyranges1.reference_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          text=subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'reference_readers.py','exec'),old.__dict__)
+          assert Path(now.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          assert 'checking the trailer' in pr.read_gff.__doc__ and 'gzip trailer' in pr.read_gff3.__doc__
+          print('ENV',platform.python_version(),pd.__version__,now.__file__)
+          file=Path('packed.gff3.gz')
+          entrypoints=['read_gff','read_gff3']
+          expected=('g1','g2','g3')
+          def read(mod,method,n):
+              with patch.object(mod,'_pyarrow_csv',return_value=None):
+                  try:
+                      result=getattr(mod,method)(file,nrows=n)
+                  except gzip.BadGzipFile as exc:
+                      assert 'CRC check failed' in str(exc)
+                      return 'CRC'
+                  return tuple(result.ID)
+          checks=0
+          for version in [True,False]:
+              for marker in [True,False]:
+                  for nl in ['\n','\r\n']:
+                      members=[]
+                      for k in range(1,4):
+                          head='##gff-version 3'+nl if version and k==1 else ''
+                          row=f'chr1\tsrc\tgene\t{k}\t{k+4}\t.\t+\t.\tID=g{k}'+nl
+                          comments=('#'+'X'*1020+nl)*768
+                          suffix=nl.join(['##FASTA','>chr1','ACGT','']) if marker and k==3 else ''
+                          members.append(gzip.compress((head+row+comments+suffix).encode(),mtime=0))
+                      for damaged in range(4):
+                          pieces=members.copy()
+                          if damaged:
+                              broken=bytearray(pieces[damaged-1])
+                              broken[-8]^=1
+                              pieces[damaged-1]=bytes(broken)
+                          file.write_bytes(b''.join(pieces))
+                          for n in [1,2,3,None]:
+                              actual=[]
+                              for method in entrypoints:
+                                  before,after=(read(m,method,n) for m in (old,now))
+                                  if not damaged:
+                                      assert before==after==expected[:n]
+                                  else:
+                                      assert before=='CRC'
+                                      if n is None or n>damaged:
+                                          assert after=='CRC',(method,n,damaged,after)
+                                      else:
+                                          assert after==expected[:n],(method,n,damaged,after)
+                                  actual.append((before,after))
+                                  checks+=1
+                              assert actual[0]==actual[1]
+                              if version and not marker and nl=='\n':
+                                  print('CASE',damaged,n,actual[0])
+          print('MATCH',checks,'pairs, plain FASTA marker present/absent, version line present/absent, LF/CRLF, pandas path')
+          assert checks==256
+          file.unlink()
+          PY
+      - name: Verify pinned revisions and isolate the two release note conflicts
+        id: merged
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=50 https://github.com/pyranges/pyranges1.git refs/pull/227/head:refs/check/227 refs/pull/228/head:refs/check/228
+          python -u - <<'PY'
+          from pathlib import Path
+          import subprocess as sp
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          head=git('rev-parse','HEAD')
+          base=git('rev-parse','HEAD^')
+          peers=['2deb23f50a0675fddd1a94c66845e5b99cec5779','859c571333dbde65d0866f4aeda25566b5964671']
+          for number,peer in zip([227,228],peers):
+              assert git('rev-parse',f'refs/check/{number}')==peer
+              assert git('merge-base',peer,head)==base
+              print('INPUT',number,peer)
+          notes={'CHANGELOG.txt','README.md'}
+          code={'pyranges1/readers.py','tests/unit/test_readers.py'}
+          assert set(git('diff','--name-only',base,head).splitlines())==notes|code
+          for peer,expected in zip(peers,[notes,set()]):
+              for a,b in [(head,peer),(peer,head)]:
+                  out=sp.run(['git','merge-tree','--name-only','--write-tree',a,b],text=True,capture_output=True)
+                  assert out.returncode==int(bool(expected)),out.stdout
+                  conflicts=set(out.stdout.split('\n\n')[0].splitlines()[1:])
+                  assert conflicts==expected,(conflicts,expected)
+                  print('CONTROL',a[:7],b[:7],'conflicts',sorted(conflicts))
+          tree=git('merge-tree','--write-tree',*peers)
+          git('restore','--staged','--worktree','--source='+tree,'--','.')
+          git('restore','--staged','--worktree','--source='+head,'--',*code)
+          for name in notes:
+              marker=b'# Unreleased\n'
+              cur=Path(name).read_bytes()
+              original=sp.check_output(['git','show',head+':'+name])
+              assert original.count(marker)==cur.count(marker)==1
+              entry=original.split(marker)[1].splitlines()[0]
+              assert b'Previewing' in entry and b'gh-227' in cur
+              Path(name).write_bytes(cur.replace(marker,marker+entry+b'\n'))
+              assert Path(name).read_bytes().replace(entry+b'\n',b'')==cur
+          git('add','--',*notes)
+          assert set(git('diff','--cached','--name-only',tree).splitlines())==code|notes
+          assert not git('diff','--cached',head,'--',*code)
+          print('MATCH peer changes retained and reader code unchanged',git('write-tree'))
+          PY
+      - name: Compare URL copies to the original reader and check cleanup
+        run: |
+          python -u - <<'PY'
+          import gzip, io, sys, tempfile, types, subprocess, platform
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd, fsspec
+          from pyranges1 import readers as new
+          old=types.ModuleType('pyranges1.before_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          exec(compile(subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py']),'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),pd.__version__,fsspec.__version__)
+          copied=Path('url-copies').resolve()
+          copied.mkdir()
+          tempfile.tempdir=str(copied)
+          fs=fsspec.filesystem('memory')
+          row='1\tsrc\tgene\t1\t10\t.\t+\t.\tID=g1\n'
+          start='##gff-version 3\n# embedded ##FASTA marker\n'
+          fasta='##FASTA\n>1\nACGT\n'
+          matrix=[('first',start+row+row.replace('g1','g2')+fasta,1,['g1']),
+                  ('past',start+row+fasta,3,['g1']),
+                  ('large',start+row+('#'+'z'*4000+'\n')*96+row.replace('g1','g2')+fasta,1,['g1']),
+                  ('full',start+row+fasta,None,['g1']),
+                  ('none',start+fasta,1,None),
+                  ('invalid_limit',start+row,-1,None)]
+          class Stream(io.BytesIO):
+              def close(self):
+                  self.received=self.tell()
+                  super().close()
+          n=0
+          for extension in ('.gff','.gff3','.gff.gz','.gff3.gz'):
+              for label,data,limit,expected in matrix:
+                  raw=data.encode()
+                  if extension.endswith('.gz'):raw=gzip.compress(raw,mtime=0)
+                  name='test.v1'+extension
+                  fs.pipe_file('/'+name,raw)
+                  for remote in ('https','memory'):
+                      results=[]
+                      for version in (old,new):
+                          url='https://example.invalid/'+name+'?v=1' if remote=='https' else 'memory://'+name
+                          stream=Stream(raw)
+                          with patch('urllib.request.urlopen',return_value=stream) as opener,patch.object(version,'_gff3_records_before_fasta',wraps=version._gff3_records_before_fasta) as scan:
+                              try:
+                                  out=version.read_gff3(url,nrows=limit)
+                              except ValueError as exc:
+                                  assert expected is None,(label,str(exc))
+                                  out=type(exc)
+                              else:
+                                  assert expected is not None and out['ID'].tolist()==expected
+                              if limit is not None:
+                                  assert scan.call_count==(1 if version is old else 0)
+                              if remote=='https':
+                                  opener.assert_called_once()
+                                  assert stream.closed and stream.received==len(raw)
+                              else:
+                                  opener.assert_not_called()
+                                  stream.close()
+                              assert not list(copied.iterdir())
+                              results.append(out)
+                      if expected is None:assert results==[ValueError,ValueError]
+                      else:pd.testing.assert_frame_equal(*results,check_exact=True)
+                      n+=1
+                  print('MATCH',label,extension,len(raw),'bytes, both backends, copies removed')
+          assert n==48
+          print('RESULT',n,'paired cases, including failures and full reads, no temporary copies left')
+          PY
+      - name: Test all affected modules together
+        if: success() || (failure() && steps.merged.outcome == 'success')
+        run: |
+          python -m pytest -q --tb=short -rs tests/unit/test_readers.py tests/unit/test_extend_orfs.py tests/unit/test_resize_ranges.py
+          git diff --exit-code -- pyranges1 tests
