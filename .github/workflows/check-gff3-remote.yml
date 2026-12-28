@@ -1,0 +1,148 @@
+name: Check GFF3 URL previews and combined reader tests
+on:
+  push:
+    branches: ['verify/gff3-remote-peers-2910927']
+permissions:
+  contents: read
+jobs:
+  prefixes:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {py: '3.12', pd: '2.3.3'}
+          - {py: '3.13', pd: '3.1.2'}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          fetch-depth: 50
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install the reader test dependencies
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow fsspec pyfaidx pybigtools pysam 'pandas==${{ matrix.pd }}'
+      - name: Verify pinned revisions and isolate the two release note conflicts
+        id: merged
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=50 https://github.com/pyranges/pyranges1.git refs/pull/227/head:refs/check/227 refs/pull/228/head:refs/check/228
+          python -u - <<'PY'
+          from pathlib import Path
+          import subprocess as sp
+          def git(*args):
+              return sp.check_output(['git',*args],text=True).strip()
+          head=git('rev-parse','HEAD')
+          base=git('rev-parse','HEAD^')
+          peers=['2deb23f50a0675fddd1a94c66845e5b99cec5779','859c571333dbde65d0866f4aeda25566b5964671']
+          for number,peer in zip([227,228],peers):
+              assert git('rev-parse',f'refs/check/{number}')==peer
+              assert git('merge-base',peer,head)==base
+              print('INPUT',number,peer)
+          notes={'CHANGELOG.txt','README.md'}
+          code={'pyranges1/readers.py','tests/unit/test_readers.py'}
+          assert set(git('diff','--name-only',base,head).splitlines())==notes|code
+          for peer,expected in zip(peers,[notes,set()]):
+              for a,b in [(head,peer),(peer,head)]:
+                  out=sp.run(['git','merge-tree','--name-only','--write-tree',a,b],text=True,capture_output=True)
+                  assert out.returncode==int(bool(expected)),out.stdout
+                  conflicts=set(out.stdout.split('\n\n')[0].splitlines()[1:])
+                  assert conflicts==expected,(conflicts,expected)
+                  print('CONTROL',a[:7],b[:7],'conflicts',sorted(conflicts))
+          tree=git('merge-tree','--write-tree',*peers)
+          git('restore','--staged','--worktree','--source='+tree,'--','.')
+          git('restore','--staged','--worktree','--source='+head,'--',*code)
+          for name in notes:
+              marker=b'# Unreleased\n'
+              cur=Path(name).read_bytes()
+              original=sp.check_output(['git','show',head+':'+name])
+              assert original.count(marker)==cur.count(marker)==1
+              entry=original.split(marker)[1].splitlines()[0]
+              assert b'Previewing' in entry and b'gh-227' in cur
+              Path(name).write_bytes(cur.replace(marker,marker+entry+b'\n'))
+              assert Path(name).read_bytes().replace(entry+b'\n',b'')==cur
+          git('add','--',*notes)
+          assert set(git('diff','--cached','--name-only',tree).splitlines())==code|notes
+          assert not git('diff','--cached',head,'--',*code)
+          print('MATCH peer changes retained and reader code unchanged',git('write-tree'))
+          PY
+      - name: Compare URL copies to the original reader and check cleanup
+        run: |
+          python -u - <<'PY'
+          import gzip, io, sys, tempfile, types, subprocess, platform
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd, fsspec
+          from pyranges1 import readers as new
+          old=types.ModuleType('pyranges1.before_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          exec(compile(subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py']),'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),pd.__version__,fsspec.__version__)
+          copied=Path('url-copies').resolve()
+          copied.mkdir()
+          tempfile.tempdir=str(copied)
+          fs=fsspec.filesystem('memory')
+          row='1\tsrc\tgene\t1\t10\t.\t+\t.\tID=g1\n'
+          start='##gff-version 3\n# embedded ##FASTA marker\n'
+          fasta='##FASTA\n>1\nACGT\n'
+          matrix=[('first',start+row+row.replace('g1','g2')+fasta,1,['g1']),
+                  ('past',start+row+fasta,3,['g1']),
+                  ('large',start+row+('#'+'z'*4000+'\n')*96+row.replace('g1','g2')+fasta,1,['g1']),
+                  ('full',start+row+fasta,None,['g1']),
+                  ('none',start+fasta,1,None),
+                  ('invalid_limit',start+row,-1,None)]
+          class Stream(io.BytesIO):
+              def close(self):
+                  self.received=self.tell()
+                  super().close()
+          n=0
+          for extension in ('.gff','.gff3','.gff.gz','.gff3.gz'):
+              for label,data,limit,expected in matrix:
+                  raw=data.encode()
+                  if extension.endswith('.gz'):raw=gzip.compress(raw,mtime=0)
+                  name='test.v1'+extension
+                  fs.pipe_file('/'+name,raw)
+                  for remote in ('https','memory'):
+                      results=[]
+                      for version in (old,new):
+                          url='https://example.invalid/'+name+'?v=1' if remote=='https' else 'memory://'+name
+                          stream=Stream(raw)
+                          with patch('urllib.request.urlopen',return_value=stream) as opener,patch.object(version,'_gff3_records_before_fasta',wraps=version._gff3_records_before_fasta) as scan:
+                              try:
+                                  out=version.read_gff3(url,nrows=limit)
+                              except ValueError as exc:
+                                  assert expected is None,(label,str(exc))
+                                  out=type(exc)
+                              else:
+                                  assert expected is not None and out['ID'].tolist()==expected
+                              if limit is not None:
+                                  assert scan.call_count==(1 if version is old else 0)
+                              if remote=='https':
+                                  opener.assert_called_once()
+                                  assert stream.closed and stream.received==len(raw)
+                              else:
+                                  opener.assert_not_called()
+                                  stream.close()
+                              assert not list(copied.iterdir())
+                              results.append(out)
+                      if expected is None:assert results==[ValueError,ValueError]
+                      else:pd.testing.assert_frame_equal(*results,check_exact=True)
+                      n+=1
+                  print('MATCH',label,extension,len(raw),'bytes, both backends, copies removed')
+          assert n==48
+          print('RESULT',n,'paired cases, including failures and full reads, no temporary copies left')
+          PY
+      - name: Test all affected modules together
+        if: success() || (failure() && steps.merged.outcome == 'success')
+        run: |
+          python -m pytest -q --tb=short -rs tests/unit/test_readers.py tests/unit/test_extend_orfs.py tests/unit/test_resize_ranges.py
+          git diff --exit-code -- pyranges1 tests
