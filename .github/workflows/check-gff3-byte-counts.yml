@@ -74,7 +74,7 @@ jobs:
                       stats=[]
                       for impl in ('old','new'):
                           log=Path('reads.log')
-                          args=['strace','-qq','-yy','-P',str(path.resolve()),'-e','trace=read,pread64,readv','-o',str(log),sys.executable,'check_io.py',impl,str(path),str(rows)]
+                          args=['strace','-qq','-yy','-e','signal=none','-P',str(path.resolve()),'-e','trace=read,pread64,readv','-o',str(log),sys.executable,'check_io.py',impl,str(path),str(rows)]
                           subprocess.run(args,check=True)
                           calls=log.read_text(errors='replace').splitlines()
                           sizes=[int(m[1])for l in calls if (m:=re.search(r' = (\d+)$',l))]
@@ -86,6 +86,7 @@ jobs:
           PY
           python -u check_io.py
       - name: Check attributes spanning buffer boundaries and gzip members
+        if: always()
         run: |
           python -u - <<'PY'
           import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
