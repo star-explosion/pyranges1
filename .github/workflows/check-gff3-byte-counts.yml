@@ -110,7 +110,6 @@ jobs:
                   path.write_bytes(gzip.compress(raw,mtime=0))
               else:
                   path.write_bytes(raw)
-          PY
           import itertools
           deflated=0
           total=0
