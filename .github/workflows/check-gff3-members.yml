@@ -1,0 +1,89 @@
+name: Compare GFF3 reads around gzip members and the full read boundary
+on:
+  push:
+    branches: ['verify/gff3-members-28f2bdd']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 28f2bddf60da27d04d840d98774806e94182a487
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 28f2bddf60da27d04d840d98774806e94182a487
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare both readers on valid and truncated streams
+        run: |
+          python -u - <<'PY'
+          import gzip, platform, sys, types, subprocess, importlib.metadata as meta
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          text=subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),pd.__version__,meta.version('pyarrow'))
+          path=Path('members.gff3.gz')
+          header=b'##gff-version 3\n'
+          row=b'chr1\tsrc\tgene\t1\t10\t.\t+\t.\tID=g1\n'
+          row2=row.replace(b'g1',b'g2')
+          def comments(n):
+              assert n>127
+              cnt,extra=divmod(n,103)
+              return (b'#'+b'x'*101+b'\n')*(cnt-1)+b'#'+b'x'*(101+extra)+b'\n'
+          def gz(x):
+              return gzip.compress(x,compresslevel=1,mtime=0)
+          def check(m,entry,n,arrow=False):
+              with patch.object(m,'_pyarrow_csv',wraps=m._pyarrow_csv if arrow else lambda:None):
+                  try:
+                      if entry=='scan':return m._gff3_records_before_fasta(path) if m is old else m._gff3_records_before_fasta(path,n)
+                      result=getattr(m,entry)(path,nrows=n)
+                      return tuple(result.ID)
+                  except (OSError,EOFError,ValueError) as exc:
+                      return type(exc).__name__
+          def both(entry,n,arrow=False):
+              return tuple(check(m,entry,n,arrow) for m in (old,new))
+          for length in (4096,65536,262143,262144,262145,524288,1048576):
+              first=header+row+comments(length-len(header)-len(row))
+              assert len(first)==length
+              for case,data in [('clean',gz(first)+gz(row2)),('truncated-first',gz(first)[:-5]+gz(row2)),('truncated-second',gz(first)+gz(row2)[:-5])]:
+                  path.write_bytes(data)
+                  states=[]
+                  for n in (1,2,None):
+                      outcome=both('read_gff3',n)
+                      assert outcome==both('read_gff',n)
+                      if case=='clean':
+                          target=('g1','g2')[:n]
+                          assert outcome==(target,target)
+                      if n!=1:assert outcome[0]==outcome[1],(n,case,length,outcome)
+                      states.append(outcome)
+                  print('MEMBERS',length,case,states)
+          limit=1<<24
+          for lead in (128,512,2048,4096,7500):
+              plain=header+row+comments(limit-lead-len(header)-len(row))+b'##FASTA\n>chr1\n'
+              plain+=b'N'*(limit+25-len(plain))+b'\n'
+              assert len(plain)==limit+26
+              for kind,data in [('clean',gz(plain)),('truncated',gz(plain)[:-5])]:
+                  path.write_bytes(data)
+                  counts=both('scan',None)
+                  parsed=both('read_gff3',None)
+                  print('FULL',lead,kind,counts,parsed)
+                  if kind=='clean':assert counts==(1,1) and parsed==(('g1',),('g1',))
+                  if lead==128 or counts[0]!=counts[1]:print('ARROW',lead,kind,both('read_gff3',None,True))
+          PY
