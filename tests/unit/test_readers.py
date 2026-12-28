@@ -295,6 +295,33 @@ def test_read_gff3_reads_a_file_with_a_fasta_section(tmp_path, mode):
     assert pr.read_gff3(path, nrows=1)["ID"].tolist() == ["g1"]
 
 
+@pytest.mark.parametrize("compress", [False, True])
+def test_read_gff3_preview_stops_at_fasta_without_prescanning(tmp_path, monkeypatch, compress):
+    def unexpected_scan(path):
+        pytest.fail(f"scanned all of {path} for a preview")
+
+    monkeypatch.setattr(readers, "_gff3_records_before_fasta", unexpected_scan)
+    data = "# note about ##FASTA\n" + GFF3_LINE + "##FASTA\n>chr1\nACGT\n"
+    path = write(tmp_path, data, "test.gff3", compress=compress)
+    assert pr.read_gff3(path, nrows=2)["ID"].tolist() == ["g1"]
+
+
+def test_read_gff3_preview_without_features_before_fasta(tmp_path):
+    path = write(tmp_path, "##gff-version 3\n##FASTA\n>chr1\nACGT\n", "test.gff3")
+    with pytest.raises(ValueError):
+        pr.read_gff3(path, nrows=1)
+
+
+@pytest.mark.parametrize("split", range(8))
+def test_gff3_preview_split_directive(tmp_path, split):
+    path = write(tmp_path, GFF3_LINE + "##FASTA\n>chr1\nACGT\n", "test.gff3")
+    with path.open("rb") as source:
+        preview = readers._Gff3Preview(source)
+        data = preview.read(len(GFF3_LINE) + split) + preview.read()
+    assert data.splitlines()[0] == GFF3_LINE.rstrip().encode()
+    assert b">chr1" not in data
+
+
 def test_read_gff3_reads_an_empty_attribute_field(tmp_path, mode):
     path = write(tmp_path, "chr1\tsrc\tgene\t1\t10\t.\t+\t.\t\n" + GFF3_LINE, "test.gff3")
     frame = pr.read_gff3(path)
