@@ -1,0 +1,106 @@
+name: Compare GFF preview file lifetimes and traced allocations
+on:
+  push:
+    branches: ['verify/gff3-handles-c918b8a']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Inspect descriptors and trace allocations for previews
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          python -u - <<'PY'
+          from pathlib import Path
+          from collections import Counter
+          import os, gc, gzip, sys, types, time, platform, subprocess, tracemalloc, statistics
+          import pandas as pd
+          from pyranges1 import readers as current
+          old=types.ModuleType('pyranges1.original_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          exec(compile(subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py']), 'before.py', 'exec'),old.__dict__)
+          assert Path(current.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.platform(),platform.python_version(),pd.__version__,current.__file__)
+          def handles(path):
+              # A rename alone would not prove closure on Linux.
+              names=set()
+              for fd in os.listdir('/proc/self/fd'):
+                  try:
+                      names.add((fd,os.readlink('/proc/self/fd/'+fd)))
+                  except FileNotFoundError:
+                      continue
+              return [k for k,v in names if v==str(path.resolve())]
+          raw=Path('fly.gff3').read_bytes()
+          header=b'##gff-version 3\n'
+          row=b'1\tsrc\tgene\t1\t5\t.\t+\t.\tID=g1\n'
+          cases={'normal':raw,'embedded':header+row+b'##FASTA\n>seq\nACTG\n','empty':header+b'##FASTA\n>seq\nAGCT\n','malformed':header+row+b'too\tmany\ttabs\tin\tthis\tinput\tfor\ta\tvalid\tline\n','encoding':header+row.replace(b'g1',b'\xff'),'long':header+row*12000+b'##FASTA\n>seq\nACTG\n'}
+          def sample(mod,method,path,limit):
+              try:
+                  out=getattr(mod,method)(path,nrows=limit)
+              except Exception as exc:
+                  out=exc
+              opened=handles(path)
+              return out, bool(opened)
+          for ext in ('.gff3','.gff.gz'):
+              stats=Counter()
+              for label,source in cases.items():
+                  path=Path('input'+ext)
+                  path.write_bytes(source if ext=='.gff3' else gzip.compress(source,mtime=0))
+                  with path.open('rb') as f:
+                      assert len(handles(path))==1
+                  assert not handles(path)
+                  for method in ('read_gff3','read_gff'):
+                      for limit in (0,1,2,1000,60000):
+                          a,held_a=sample(old,method,path,limit)
+                          b,held_b=sample(current,method,path,limit)
+                          if isinstance(a,Exception):
+                              assert type(b)==type(a),(method,label,limit,type(a),type(b))
+                              stats['errors']+=1
+                          else:
+                              pd.testing.assert_frame_equal(a,b,check_exact=True)
+                              stats['tables']+=1
+                          stats['before_open']+=held_a
+                          stats['after_open']+=held_b
+                          if held_a or held_b: print('OPEN',method,ext,label,limit,held_a,held_b)
+                          del a,b
+                          gc.collect()
+                          assert not handles(path)
+                  path.unlink()
+              print('HANDLES',ext,dict(stats))
+              assert not stats['after_open']
+              path=Path('fly'+ext)
+              if ext.endswith('gz'):path.write_bytes(gzip.compress(raw,mtime=0))
+              for n in (1,1000,60000):
+                  peaks=[[],[]]
+                  for round in range(7):
+                      out=[]
+                      for k in ([0,1] if round%2 else [1,0]):
+                          gc.collect()
+                          tracemalloc.start()
+                          value=(old,current)[k].read_gff3(path,nrows=n)
+                          peak=tracemalloc.get_traced_memory()[1]
+                          tracemalloc.stop()
+                          if round:peaks[k].append(peak)
+                          assert not handles(path)
+                          out.append(value)
+                      pd.testing.assert_frame_equal(*out,check_exact=True)
+                  print('PEAK',ext,n,len(out[0]),list(map(statistics.median,peaks)),peaks)
+          PY
