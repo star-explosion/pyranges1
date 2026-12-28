@@ -1,0 +1,42 @@
+name: Identify the file protocol for GFF3 previews
+on:
+  push:
+    branches: ['verify/gff3-typing-90f2570']
+permissions:
+  contents: read
+jobs:
+  interface:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 90f25702dc4222f1d2cd8ad53ec4f12b91245348
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - run: |
+          python -m pip install ty==0.0.87 pandas-stubs==2.3.3.260113 pandas==3.1.2 numpy==2.5.5
+          python - <<'PY'
+          from pathlib import Path
+          from sysconfig import get_paths
+          stub = (Path(get_paths()['purelib'])/'pandas-stubs/_typing.pyi').read_text()
+          print(stub[stub.index("class BaseBuffer"):stub.index("FilePath:",stub.index("class ReadCsvBuffer"))][:2400])
+          text=Path('pyranges1/readers.py').read_text()
+          tmp = text[text.index('class _Gff3Preview'):text.index('@contextmanager',text.index('class _Gff3Preview'))]
+          tests='''
+          from pathlib import Path
+          from typing import override
+          import io
+          import pandas as pd
+          from pandas._typing import ReadCsvBuffer
+          ''' + tmp
+          for i,typ in enumerate(['_Gff3Preview','io.BufferedReader','io.TextIOWrapper','io.BufferedIOBase','io.BytesIO']):
+              tests+=f'def fn{i}(src: {typ}, mixed: Path | {typ}):\n'
+              tests+=f'    stream: ReadCsvBuffer[{"str" if "Text" in typ else "bytes"}] = src\n'
+              tests+='    pd.read_csv(src, chunksize=100, nrows=5)\n    pd.read_csv(mixed, chunksize=100, nrows=5)\n'
+          Path('diagnose.py').write_text(tests)
+          print(tests)
+          PY
+          ty check diagnose.py --output-format concise || ty check diagnose.py | head -60
