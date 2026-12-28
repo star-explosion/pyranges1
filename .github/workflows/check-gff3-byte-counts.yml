@@ -1,0 +1,144 @@
+name: Check UTF-8 and count bytes returned for limited GFF3 previews
+on:
+  push:
+    branches: ['verify/gff3-byte-counts-2910927']
+permissions:
+  contents: read
+jobs:
+  prefixes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 2910927d0a1d092a162d6de61ce7077dda7b8eb5
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Count bytes returned by file reads, including repeat reads
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/sample_data/raw/yeast_gbk/NC_001133.gbk.gff -o yeast.raw
+          command -v strace || (sudo apt-get -qq update && sudo apt-get -qq install -y strace)
+          strace -V
+          cat > check_io.py <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          import re
+          if len(sys.argv)>1:
+              _,impl,path,n=sys.argv
+              result=read(old if impl=='old' else new,Path(path),int(n))
+              print('RESULT',impl,path,n,len(result))
+              assert len(result)==min(int(n),437 if 'yeast' in path else 49981)
+              sys.exit(0)
+          print('CONTROL parser active',bool(new._compiled_gff3_parser()))
+          for sample,source,nfeat,hasfasta in [('yeast','yeast.raw',437,True),('fly','dmel.gff3',49981,False)]:
+              data=Path(source).read_bytes()
+              assert (b'\n##FASTA' in data)==hasfasta
+              for compressed in (False,True):
+                  path=Path(sample+'.gff3'+('.gz' if compressed else ''))
+                  store(path,data)
+                  for rows in ((1,438) if hasfasta else (1000,45000)):
+                      a=read(old,path,rows)
+                      b=read(new,path,rows)
+                      check(a,b)
+                      assert len(a)==min(rows,nfeat)
+                      stats=[]
+                      for impl in ('old','new'):
+                          log=Path('reads.log')
+                          args=['strace','-qq','-yy','-P',str(path.resolve()),'-e','trace=read,pread64,readv','-o',str(log),sys.executable,'check_io.py',impl,str(path),str(rows)]
+                          subprocess.run(args,check=True)
+                          calls=log.read_text(errors='replace').splitlines()
+                          sizes=[int(m[1])for l in calls if (m:=re.search(r' = (\d+)$',l))]
+                          assert sizes and sum(sizes)>0 and len(sizes)==len(calls),calls[:3]
+                          stats.append((sum(sizes),len(calls)))
+                      print('BYTES',path,rows,'file',path.stat().st_size,'old/new (returned, calls)',stats,flush=True)
+                      if rows<=1000:assert stats[1][0]<stats[0][0],stats
+          print('MATCH eight input and limit pairs, all columns including types and order')
+          PY
+          python -u check_io.py
+      - name: Check attributes spanning buffer boundaries and gzip members
+        run: |
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          PY
+          import itertools
+          deflated=0
+          total=0
+          for nl in (b'\n',b'\r\n'):
+              header=b'##gff-version 3'+nl+b'# mentions ##FASTA'+nl+nl
+              feature=b'chr1\tsrc\tgene\t1\t12\t.\t+\t.\tID=g1;Note='
+              for code in ('\u00e9','\u4e2d','\U0001f9ec'):
+                  for offset in range(1,len(code.encode())):
+                      for cut in (8192,262144):
+                          pad=cut-offset-len(header+feature)-len(nl)
+                          prefix=header+b'#'+b' '* (pad-1)+nl+feature
+                          assert len(prefix)+offset==cut
+                          name=code+' end'
+                          data=prefix+name.encode()+nl+b'###'+nl+b'chr2\tsrc\tgene\t4\t9\t.\t-\t.\tID=g2;Other=%3B'+nl+b'##FASTA'+nl+b'>chr1'+nl+b'ACGT'+nl
+                          for zipped in (False,True):
+                              path=Path('split.gff3.gz' if zipped else 'split.gff3')
+                              if zipped:
+                                  path.write_bytes(gzip.compress(data[:cut])+gzip.compress(data[cut:]))
+                                  deflated+=1
+                              else:path.write_bytes(data)
+                              for reader,n in itertools.product(('read_gff3','read_gff'),(1,2,3)):
+                                  a=getattr(old,reader)(path,nrows=n)
+                                  b=getattr(new,reader)(path,nrows=n)
+                                  check(a,b)
+                                  assert len(a)==min(n,2)
+                                  assert b['Note'].iloc[0]==name and b['ID'].tolist()==['g1','g2'][:n]
+                                  assert b['Start'].tolist()==[0,3][:n]
+                                  if n>1:assert b['Other'].iloc[1]=='%3B'
+                                  total+=1
+          print('MATCH',total,'comparisons,',deflated,'gzip member splits, LF and CRLF, 2/3/4-byte characters')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
