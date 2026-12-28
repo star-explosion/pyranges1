@@ -1,0 +1,95 @@
+name: Measure GFF3 preview read volume
+on:
+  push:
+    branches: ['verify/gff3-read-volume-39bfcbd']
+permissions:
+  contents: read
+jobs:
+  volume:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 39bfcbd0e91fc90162f9a934cf921d7cd3df4061
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Install and check reader tests
+        run: |
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 39bfcbd0e91fc90162f9a934cf921d7cd3df4061
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip install -e . pytest pyarrow 'ruff==0.14.1'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Measure Linux rchar for each public GFF3 preview
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.raw
+          curl -fLsS --retry 3 https://raw.githubusercontent.com/GMOD/jbrowse/11827dc2ef385fb3dd0884e587751835077559fa/sample_data/raw/yeast_gbk/NC_001133.gbk.gff -o yeast.raw
+          python -u - <<'PY'
+          import gzip, importlib.metadata as meta, platform, statistics, subprocess, sys, time, types
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd
+          from pyranges1 import readers as new
+          old = types.ModuleType('pyranges1.before_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          text = subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(text,'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:meta.version(k) for k in ['pandas','pyranges1','pyarrow','gtfreader','ruranges']},new.__file__)
+          def check(x,y):
+              pd.testing.assert_frame_equal(x,y,check_exact=True,check_categorical=True)
+          def read(m,path,n):
+              return m.read_gff3(path,nrows=n)
+          def store(path,raw):
+              if path.suffix=='.gz':
+                  path.write_bytes(gzip.compress(raw,mtime=0))
+              else:
+                  path.write_bytes(raw)
+          import os
+          fd=os.open('/proc/self/io',os.O_RDONLY)
+          def measure(func,*params):
+              before=os.pread(fd,4096,0)
+              value=func(*params)
+              after=os.pread(fd,4096,0)
+              delta=int(after.split()[1])-int(before.split()[1])-len(before)
+              return value,delta
+
+          assert measure(lambda:0)[1]==0
+          def direct(path):
+              return len(path.read_bytes())
+
+          total=0
+          for name,lines in [('dmel',49981),('yeast',437)]:
+              raw=Path(name+'.raw').read_bytes()
+              for ext in ('.gff3','.gff3.gz'):
+                  path=Path(name+ext)
+                  store(path,raw)
+                  size=path.stat().st_size
+                  assert measure(direct,path)==(size,size)
+                  print('FILE',path,len(raw),size,raw.find(b'##FASTA'))
+                  for n in (1,100,1000,10000,lines,None) if name=='dmel' else (1,200,437,438,None):
+                      for entry in ('read_gff3','read_gff'):
+                          before,after=getattr(old,entry),getattr(new,entry)
+                          expected=before(path,nrows=n)
+                          check(expected,after(path,nrows=n))
+                          assert len(expected)==(lines if n is None else min(n,lines)),(name,n,len(expected))
+                          measured={before:[],after:[]}
+                          for order in [(before,after),(after,before),(before,after)]:
+                              for method in order:
+                                  result,count=measure(method,path,n)
+                                  check(expected,result)
+                                  measured[method].append(count)
+                          x=statistics.median(measured[before])
+                          y=statistics.median(measured[after])
+                          print('READ',path,entry,n,x,y,'spread',max(measured[before])-min(measured[before]),max(measured[after])-min(measured[after]))
+                          if name=='dmel' and n==1:
+                              assert x>size and 0<y<x
+                          total+=1
+          os.close(fd)
+          print('MATCH',total,'paired medians after warmup, three reads per version, process rchar incl. readahead, not disk I/O')
+          PY
