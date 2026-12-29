@@ -1,0 +1,148 @@
+name: Check GFF3 boundaries and real file previews on macOS
+on:
+  push:
+    branches: ['verify/gff3-macos-0470b15']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0470b1559d14945e174eb567dfd50f4927799237
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          git diff --check HEAD^ HEAD
+          git log -2 --format=%H
+          test "$(git rev-parse HEAD)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox -vv --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
+      - name: Verify reader coverage and versions in the tox environment
+        run: |
+          set -euo pipefail
+          py=".tox/py$(python -c 'import sys; print("%d%d" % sys.version_info[:2])')/bin/python"
+          "$py" -c 'import importlib.metadata as meta; print("VERSIONS", {k: meta.version(k) for k in ["numpy", "pandas", "pyarrow", "ruranges", "gtfreader"]})'
+          "$py" -m pytest -q --tb=short tests/unit/test_readers.py
+          git diff --exit-code HEAD -- pyranges1 tests
+      - name: Compare peak memory and exact frames for the TAIR10 preview
+        if: matrix.py == '3.13'
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/.tox/py313/bin:$PATH"
+          git worktree add --detach ../baseline HEAD^
+          sysctl -n machdep.cpu.brand_string
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          test "$(stat -f %z tair.gff3.gz)" = 4688877
+          cat > measure.py <<'PY'
+          import os,sys,time,platform,gc,importlib.util
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          import pandas as pd
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          which,path,mode,output=sys.argv[1:]
+          has_arrow=importlib.util.find_spec('pyarrow') is not None
+          assert has_arrow==(which=='fast'),(which,has_arrow)
+          if mode=='info':
+              print('ENV',which,platform.python_version(),pd.__version__,readers.__file__,has_arrow)
+              if has_arrow:
+                  import pyarrow
+                  print('ARROW',pyarrow.__version__)
+              sys.exit()
+          def peak():
+              import resource
+              assert sys.platform == "darwin"
+              return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024**2)
+          trace=[]
+          scan=readers._gff3_records_before_fasta
+          def counted(p):
+              trace.append(1)
+              return scan(p)
+          readers._gff3_records_before_fasta=counted
+          gc.collect()
+          pre=peak()
+          start=time.perf_counter_ns()
+          df=readers.read_gff3(path,nrows=None if mode=='full' else 1000)
+          ms=(time.perf_counter_ns()-start)*1e-6
+          rss=peak()
+          assert len(df)==(1000 if mode=='preview' else int(os.environ['RECORDS']))
+          assert len(trace)<=1
+          if not has_arrow or mode=='preview':assert len(trace)==1
+          print(len(df),len(trace),round(pre,3),round(rss,3),round(ms,3))
+          df.to_pickle(output)
+          PY
+          cat > check.py <<'PY'
+          import pandas as pd,sys
+          from pandas.testing import assert_frame_equal
+          a,b=map(pd.read_pickle,sys.argv[1:])
+          assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          PY
+          python -u - fast <<'PY'
+          from pathlib import Path
+          import sys,os,gzip,subprocess as sp,statistics
+          here=Path.cwd().resolve()
+          roots=[here.parent/'baseline',here]
+          assert not any(x.is_symlink()for x in roots)
+          inputs=here/'tair.gff3.gz'
+          with gzip.open(inputs,'rb')as f:
+              n=0
+              for row in f:
+                  assert not row.startswith(b'##FASTA')
+                  if row.strip() and not row.startswith(b'#'):n+=1
+          assert n>60000
+          print('ROWS',n)
+          os.environ['RECORDS']=str(n)
+          outputs=[str(here/'base.pkl'),str(here/'proposal.pkl')]
+          def cmd(mode,i):
+              return [sys.executable,str(here/'measure.py'),sys.argv[1],str(inputs),mode,outputs[i]]
+          for i,root in enumerate(roots):
+              sp.run(cmd('info',i),cwd=root,check=True)
+          plain=here/'tair.gff3'
+          plain.write_bytes(gzip.decompress(inputs.read_bytes()))
+          assert n==590264
+          assert b'##FASTA' not in plain.read_bytes()
+          print('INPUT',inputs.stat().st_size,plain.stat().st_size)
+          for inputs in [inputs,plain]:
+              print('FORMAT',inputs.name)
+              pairs=0
+              for mode in ('preview',):
+                  results=[[],[]]
+                  for r in range(-1,6):
+                      for i in ((0,1) if r%2==0 else (1,0)):
+                          vals=list(map(float,sp.check_output(cmd(mode,i),cwd=roots[i],text=True).split()))
+                          assert len(vals)==5
+                          if r>=0:results[i].append(vals)
+                      sp.run([sys.executable,'check.py',*outputs],check=True)
+                      pairs+=1
+                  print('RAWDATA',mode,results)
+                  assert len({tuple(r[:2])for g in results for r in g})==1
+                  print('PATH',mode,'rows',int(results[0][0][0]),'scanner calls',int(results[0][0][1]))
+                  for col,k in [(2,'initial_MiB'),(3,'peak_MiB'),(4,'ms')]:
+                      a,b=([row[col]for row in group] for group in results)
+                      x,y=map(statistics.median,(a,b))
+                      print('RESULT',mode,k,x,y,'median percent saved',round(100*(1-y/x),3),'lower',sum(t>u for t,u in zip(a,b)),'of 6')
+              print('MATCH',pairs,'fresh process pairs compared exactly with dtypes, row order and categories')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
