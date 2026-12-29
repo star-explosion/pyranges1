@@ -1,12 +1,20 @@
-name: Compare peak RSS and GFF3 output on TAIR10 and BDGP6 annotations
+name: Check GFF3 gzip trailer positions relative to the original read boundary
 on:
   push:
-    branches: ['verify/gff3-full-annotations-a1fecb6']
+    branches: ['verify/gff3-member-end-a1fecb6']
 permissions:
   contents: read
 jobs:
-  resident:
-    runs-on: ubuntu-24.04
+  members:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {python: '3.12', os: ubuntu-24.04, scope: readers}
+          - {python: '3.13', os: ubuntu-24.04, scope: readers}
+          - {python: '3.14', os: ubuntu-24.04, scope: scanner}
+          - {python: '3.15', os: windows-latest, scope: scanner}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -14,95 +22,115 @@ jobs:
           ref: a1fecb6c338687ed444b4d5e77dadb13e0ac66a5
           fetch-depth: 2
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
-          python-version: '3.13'
-      - name: Measure peak resident memory in fresh processes and check exact output
+          python-version: ${{ matrix.python }}
+      - name: Check revisions and install reader dependencies on the upstream matrix
+        shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = a1fecb6c338687ed444b4d5e77dadb13e0ac66a5
           test "$(git rev-parse HEAD^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
-          python -m pip install -q -e . pyarrow 'pandas==3.1.2'
-          git worktree add --detach ../baseline HEAD^
-          grep -m1 'model name' /proc/cpuinfo
-          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
-          curl -fsSL --retry 3 'https://raw.githubusercontent.com/StephenRicher/RNAFlow/abc07b5d65e6b8f15ef0677974bc0df91dbd24de/example/genome/Drosophila_melanogaster.BDGP6.32.104.gff3.gz' -o bdgp.gff3.gz
-          test "$(stat -c %s tair.gff3.gz)" = 4688877
-          test "$(stat -c %s bdgp.gff3.gz)" = 5713526
-          python - <<'PY'
-          import gzip, shutil
+          git diff --check HEAD^ HEAD
+          if [ "${{ matrix.scope }}" = readers ]; then python -m pip install -q -e . pyarrow 'pandas==3.1.2'; fi
+      - name: Compare original and current scanners to one 16 MiB gzip read
+        shell: bash
+        run: |
+          python -B -u - <<'PY'
+          import ast, gzip, sys, platform, types, subprocess, zlib, importlib, io
           from pathlib import Path
-          for stem in ('tair','bdgp'):
-              z=Path(stem+'.gff3.gz')
-              p=Path(stem+'.gff3')
-              with gzip.open(z,'rb') as f,p.open('wb')as out:shutil.copyfileobj(f,out)
-              with p.open('rb') as f:
-                  n=0
-                  for row in f:
-                      assert not row.startswith(b'##FASTA')
-                      if row.strip() and not row.startswith(b'#'):n+=1
-              print('FIXTURE',stem,z.stat().st_size,p.stat().st_size,n)
-              assert n>60000 and p.stat().st_size>2**25
+          from collections import Counter
+          from unittest.mock import patch
+          print('ENV',platform.python_version(),platform.system(),zlib.ZLIB_RUNTIME_VERSION)
+          path=Path('pyranges1/readers.py')
+          source=subprocess.check_output(['git','show','HEAD^:'+str(path.as_posix())])
+          old=types.ModuleType('pyranges1.original_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          full=platform.system()=='Linux' and sys.version_info[:2]<=(3,13)
+          if full:
+              import pandas as pd
+              import pyarrow
+              from pyranges1 import readers as new
+              assert Path(new.__file__).resolve()==path.resolve()
+              exec(compile(source,'original_readers.py','exec'),old.__dict__)
+              print('LIB',pd.__version__,pyarrow.__version__)
+          else:
+              new=types.ModuleType('pyranges1.candidate_readers')
+              for module,rev in [(old,source),(new,path.read_bytes())]:
+                  tree=ast.parse(rev)
+                  fn,=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='_gff3_records_before_fasta']
+                  module.Path=Path
+                  exec(compile(ast.Module([fn],type_ignores=[]),'standalone_scanner.py','exec'),module.__dict__)
+          block=1<<24
+          name=Path('members.gff3.gz')
+          hdr=b'##gff-version 3\nchr1\tsrc\tgene\t1\t4\t.\t+\t.\tID=g1\n##FASTA\n>chr1\n'
+          body=(b'ACGT'*20+b'\n')*((block+(1<<18))//81+2)
+          def zipit(data):
+              return gzip.compress(data,compresslevel=1,mtime=0)
+          def flip(blob,n):
+              return blob[:n]+bytes([blob[n]^1])+blob[n+1:]
+          def result(module,method):
+              try:
+                  if method=='scan':
+                      assert module._gff3_records_before_fasta(name)==1
+                  elif method=='direct':
+                      with gzip.open(name,'rb')as reader:
+                          assert reader.read(block).startswith(hdr)
+                  else:
+                      got=getattr(module,method)(name,nrows=1)
+                      assert len(got)==1 and got['ID'].tolist()==['g1']
+                  return ('ok','')
+              except (OSError,EOFError,zlib.error) as exc:
+                  return (type(exc).__name__,str(exc))
+          totals=Counter()
+          audit=Counter()
+          unexpected=[]
+          second=zipit(body[:65536])
+          for offset in (-65536,-8193,-8192,-8191,-1,0,1,8191,8192,8193,65536):
+              raw=hdr+body[:block+offset-len(hdr)]
+              assert len(raw)==block+offset
+              for layout in ['one','split']:
+                  if layout=='one':
+                      start=b''
+                      end=zipit(raw)
+                  else:
+                      # A non-aligned initial member, padding and a valid empty member.
+                      start=zipit(raw[:262147])+b'\0'*9+zipit(b'')
+                      end=zipit(raw[262147:])
+                  bad=flip(end,-8)
+                  for damage,stream in [
+                      ('intact',start+end+second),
+                      ('crc',start+bad+second),
+                      ('size',start+flip(end,-4)+second),
+                      ('truncate',start+end[:-8]),
+                      ('next_header',start+end+b'not gzip'),
+                      ('next_crc',start+end+flip(second,-8)),
+                  ]:
+                      name.write_bytes(stream)
+                      # The full stream check establishes that each faulty member really is invalid.
+                      try:
+                          with gzip.open(name,'rb') as f:
+                              while f.read(1<<18):pass
+                          assert damage=='intact'
+                      except (OSError,EOFError,zlib.error):
+                          assert damage!='intact'
+                      expected=result(None,'direct')
+                      if damage=='intact':assert expected[0]=='ok'
+                      outcomes=[]
+                      for method in ['scan']+(['read_gff3','read_gff']if full and abs(offset)<=1 else []):
+                          a,b=(result(m,method)for m in (old,new))
+                          totals[method]+=1
+                          outcomes.append((method,a[0],b[0]))
+                          if a!=b or (method=='scan' and a!=expected):
+                              unexpected.append((offset,layout,damage,method,expected,a,b))
+                          if damage!='intact':
+                              audit[method,'detected' if a[0]!='ok' else 'not_detected']+=1
+                      if abs(offset)<=1 and layout=='one':
+                          print('CASE',offset,damage,expected[0],outcomes)
+          print('TOTALS',totals,audit)
+          print('DIFF',len(unexpected),unexpected[:5])
+          assert not unexpected
+          assert totals['scan']==132 and (not full or totals['read_gff3']==totals['read_gff']==36)
+          print('MATCH all returns and exception types and messages')
           PY
-          cat > measure.py <<'PY'
-          import sys, platform, resource, gc, time
-          from pathlib import Path
-          sys.path.insert(0,str(Path.cwd()))
-          from pyranges1 import readers
-          import pandas as pd, pyarrow as pa
-          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
-          path,n,output=sys.argv[1:]
-          if n=='info':
-              print('ENV',platform.python_version(),pd.__version__,pa.__version__,readers.__file__)
-              sys.exit()
-          def high():
-              return int(next(line.split()[1] for line in Path('/proc/self/status').read_text().splitlines()if line.startswith('VmHWM:')))
-          gc.collect()
-          before=high()
-          start=time.perf_counter_ns()
-          frame=readers.read_gff3(path,nrows=int(n))
-          ms=(time.perf_counter_ns()-start)*1e-6
-          peak=high()
-          ru=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-          assert peak>=before>0
-          assert len(frame)==int(n)
-          print(before,peak,ru,len(frame),ms)
-          frame.to_pickle(output)
-          PY
-          cat > compare.py <<'PY'
-          import pandas as pd, sys
-          from pandas.testing import assert_frame_equal
-          a,b=map(pd.read_pickle,sys.argv[1:])
-          assert_frame_equal(a,b,check_exact=True,check_categorical=True)
-          PY
-          python -u - <<'PY'
-          from pathlib import Path
-          import subprocess as sp,sys,statistics
-          here=Path.cwd().resolve()
-          roots=[here.parent/'baseline',here]
-          assert not any(x.is_symlink() for x in roots)
-          bins=[str(here/'a.pkl'),str(here/'b.pkl')]
-          for root in roots:
-              sp.run([sys.executable,str(here/'measure.py'),'','info',''],cwd=root,check=True)
-          cases=0
-          for f,n in [('tair',1000),('bdgp',1000),('tair',60000),('bdgp',60000)]:
-              for ext in ('.gff3','.gff3.gz'):
-                  file=str(here/(f+ext))
-                  data=[[],[]]
-                  for r in range(-1,6):
-                      for i in ((0,1)if r%2==0 else (1,0)):
-                          cmd=[sys.executable,str(here/'measure.py'),file,str(n),bins[i]]
-                          vals=list(map(float,sp.check_output(cmd,cwd=roots[i],text=True).split()))
-                          assert len(vals)==5
-                          if r>=0:data[i].append(vals)
-                      sp.run([sys.executable,'compare.py',*bins],check=True)
-                      cases+=1
-                  print('RAWDATA',f+ext,n,data)
-                  print('TIMING',f+ext,n,*[statistics.median(v[4] for v in group)for group in data])
-                  for field in (0,1,2):
-                      a,b=[statistics.median(v[field] for v in group)/1024 for group in data]
-                      print('RESULT',f+ext,n,['pre','peak','ru'][field],a,b,'wins',sum(x[field]>y[field]for x,y in zip(*data)))
-          print('MATCH',cases,'fresh process pairs including warmup')
-          assert cases==56
-          PY
-          git diff --exit-code HEAD -- pyranges1 tests
