@@ -1,0 +1,108 @@
+name: Compare peak RSS and GFF3 output on TAIR10 and BDGP6 annotations
+on:
+  push:
+    branches: ['verify/gff3-full-annotations-a1fecb6']
+permissions:
+  contents: read
+jobs:
+  resident:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a1fecb6c338687ed444b4d5e77dadb13e0ac66a5
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.13'
+      - name: Measure peak resident memory in fresh processes and check exact output
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a1fecb6c338687ed444b4d5e77dadb13e0ac66a5
+          test "$(git rev-parse HEAD^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          python -m pip install -q -e . pyarrow 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/StephenRicher/RNAFlow/abc07b5d65e6b8f15ef0677974bc0df91dbd24de/example/genome/Drosophila_melanogaster.BDGP6.32.104.gff3.gz' -o bdgp.gff3.gz
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s bdgp.gff3.gz)" = 5713526
+          python - <<'PY'
+          import gzip, shutil
+          from pathlib import Path
+          for stem in ('tair','bdgp'):
+              z=Path(stem+'.gff3.gz')
+              p=Path(stem+'.gff3')
+              with gzip.open(z,'rb') as f,p.open('wb')as out:shutil.copyfileobj(f,out)
+              with p.open('rb') as f:
+                  n=0
+                  for row in f:
+                      assert not row.startswith(b'##FASTA')
+                      if row.strip() and not row.startswith(b'#'):n+=1
+              print('FIXTURE',stem,z.stat().st_size,p.stat().st_size,n)
+              assert n>60000 and p.stat().st_size>2**25
+          PY
+          cat > measure.py <<'PY'
+          import sys, platform, resource, gc, time
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          from pyranges1 import readers
+          import pandas as pd, pyarrow as pa
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          path,n,output=sys.argv[1:]
+          if n=='info':
+              print('ENV',platform.python_version(),pd.__version__,pa.__version__,readers.__file__)
+              sys.exit()
+          def high():
+              return int(next(line.split()[1] for line in Path('/proc/self/status').read_text().splitlines()if line.startswith('VmHWM:')))
+          gc.collect()
+          before=high()
+          start=time.perf_counter_ns()
+          frame=readers.read_gff3(path,nrows=int(n))
+          ms=(time.perf_counter_ns()-start)*1e-6
+          peak=high()
+          ru=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          assert peak>=before>0
+          assert len(frame)==int(n)
+          print(before,peak,ru,len(frame),ms)
+          frame.to_pickle(output)
+          PY
+          cat > compare.py <<'PY'
+          import pandas as pd, sys
+          from pandas.testing import assert_frame_equal
+          a,b=map(pd.read_pickle,sys.argv[1:])
+          assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          PY
+          python -u - <<'PY'
+          from pathlib import Path
+          import subprocess as sp,sys,statistics
+          here=Path.cwd().resolve()
+          roots=[here.parent/'baseline',here]
+          assert not any(x.is_symlink() for x in roots)
+          bins=[str(here/'a.pkl'),str(here/'b.pkl')]
+          for root in roots:
+              sp.run([sys.executable,str(here/'measure.py'),'','info',''],cwd=root,check=True)
+          cases=0
+          for f,n in [('tair',1000),('bdgp',1000),('tair',60000),('bdgp',60000)]:
+              for ext in ('.gff3','.gff3.gz'):
+                  file=str(here/(f+ext))
+                  data=[[],[]]
+                  for r in range(-1,6):
+                      for i in ((0,1)if r%2==0 else (1,0)):
+                          cmd=[sys.executable,str(here/'measure.py'),file,str(n),bins[i]]
+                          vals=list(map(float,sp.check_output(cmd,cwd=roots[i],text=True).split()))
+                          assert len(vals)==5
+                          if r>=0:data[i].append(vals)
+                      sp.run([sys.executable,'compare.py',*bins],check=True)
+                      cases+=1
+                  print('RAWDATA',f+ext,n,data)
+                  print('TIMING',f+ext,n,*[statistics.median(v[4] for v in group)for group in data])
+                  for field in (0,1,2):
+                      a,b=[statistics.median(v[field] for v in group)/1024 for group in data]
+                      print('RESULT',f+ext,n,['pre','peak','ru'][field],a,b,'wins',sum(x[field]>y[field]for x,y in zip(*data)))
+          print('MATCH',cases,'fresh process pairs including warmup')
+          assert cases==56
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
