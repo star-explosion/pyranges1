@@ -1024,11 +1024,16 @@ def _gff3_records_before_fasta(path: Path) -> int | None:
     opener = gzip.open if compressed else open
     with opener(path, "rb") as fh:
         tail = b""
-        while chunk := fh.read(1 << 24):
-            if b"##FASTA" in tail + chunk:
+        # Search in small buffers, including directives spanning two reads.
+        # Keep the 16 MiB gzip read-ahead so the same CRC errors are reported.
+        found = False
+        while chunk := fh.read(1 << 18):
+            if not found:
+                found = b"##FASTA" in chunk or b"##FASTA" in tail + chunk[:6]
+                tail = chunk[-6:]
+            if found and (not compressed or fh.tell() % (1 << 24) == 0):
                 break
-            tail = chunk[-6:]
-        else:
+        if not found:
             return None
     records = 0
     with opener(path, "rb") as fh:
