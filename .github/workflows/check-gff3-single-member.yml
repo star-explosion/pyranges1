@@ -1,0 +1,126 @@
+name: Compare GFF3 previews on public files and incomplete single-member gzip streams
+on:
+  push:
+    branches: ['verify/gff3-single-member-c918b8a']
+permissions:
+  contents: read
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { py: '3.12', pd: '2.3.3' }
+          - { py: '3.13', pd: '3.1.2' }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '${{ matrix.py }}'
+      - name: Check the exact revision and run the reader suite
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = c918b8a4a9f6331b10b7d817c2a911e3a06cbde2
+          test "$(git rev-parse HEAD^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^ HEAD
+          python -m pip install -e . pytest pyarrow fsspec pyfaidx pybigtools pysam 'pandas==${{ matrix.pd }}'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare complete files and single-member gzip behavior
+        run: |
+          set -euo pipefail
+          host=https://raw.githubusercontent.com
+          curl -fsSL --retry 3 "$host/BioJulia/BioFmtSpecimens/a88ddc9ceca014f47716406f0ede706a70bbbe49/GFF3/only_fasta.gff3" -o only.gff3
+          curl -fsSL --retry 3 "$host/sanger-pathogens/Roary/0ed3d0fb8abc4feb7b438158b33fa57812f56fa7/t/data/real_data_1.gff" -o roary.gff3
+          curl -fsSL --retry 3 "$host/genometools/genometools/8cff3363b7f0f395b93dd12cd67dbf7e6804109e/testdata/standard_fasta_example.gff3" -o standard.gff3
+          curl -fsSL --retry 3 "$host/NAL-i5K/GFF3toolkit/c330551e0beaca858d4543f245da51cbf53ba858/example_file/new_models.gff3" -o models.gff3
+          curl -fsSL --retry 3 "$host/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff" -o fly.gff3
+          test "$(stat -c %s fly.gff3)" = 9023416
+          test "$(stat -c %s models.gff3)" = 1700110
+          test "$(stat -c %s roary.gff3)" = 145749
+          test "$(stat -c %s standard.gff3)" = 1577
+          test "$(stat -c %s only.gff3)" = 32
+          python -u - <<'PY'
+          import gzip, subprocess, types, sys, zlib
+          from pathlib import Path
+          from collections import Counter
+          import platform, contextlib
+          from unittest.mock import patch
+          import pandas as pd
+          import pyarrow
+          from pyranges1 import readers as new
+          old=types.ModuleType('pyranges1.before_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          exec(compile(subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py']),'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),pd.__version__,pyarrow.__version__)
+          apis=['read_gff3','read_gff']
+          def read(m,method,path,n,arrow=True):
+              with contextlib.nullcontext() if arrow else patch.object(m,'_pyarrow_csv',return_value=None):
+                  try:
+                      return getattr(m,method)(path,nrows=n)
+                  except (ValueError,EOFError,OSError,IndexError,KeyError,TypeError,StopIteration,zlib.error) as exc:
+                      return (type(exc).__name__,str(exc))
+          def same(a,b):
+              if isinstance(a,tuple) or isinstance(b,tuple):
+                  return isinstance(a,tuple) and isinstance(b,tuple) and a==b
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+              return True
+          def show(a):
+              return a[0] if isinstance(a,tuple) else f'rows={len(a)}'
+          valid=Counter()
+          miss=[]
+          p=Path('sample.gff3.gz')
+          for name in ['roary','standard','only','models','fly']:
+              path=Path(name+'.gff3')
+              data=path.read_bytes()
+              first=next((i for i,x in enumerate(data.splitlines()) if x.startswith(b'##FASTA')),None)
+              lines=data.splitlines()[:first]
+              records=sum(bool(l.strip()) and not l.startswith(b'#') for l in lines)
+              print('FIXTURE',name,len(data),records,'FASTA line',first)
+              if name=='fly':assert records==49981
+              p.write_bytes(gzip.compress(data,mtime=0))
+              ns=sorted(set([0,1,5,1000,records,records+1]))+[None]
+              for f in (path,p):
+                  for api in (apis if name!='only' else ['read_gff3']):
+                      for n in ns:
+                          a,b=(read(m,api,f,n)for m in (old,new))
+                          if not same(a,b):
+                              miss.append((name,f.name,api,n,show(a),show(b)))
+                          valid[(name,show(a) if isinstance(a,tuple) else 'frame')]+=1
+          print('COMPARED',sum(valid.values()),valid,'diff',miss[:12])
+          assert not miss
+          original=Path('fly.gff3').read_bytes()
+          single=gzip.compress(original,compresslevel=6,mtime=0)
+          print('SINGLE MEMBER',len(original),len(single))
+          tails={'complete':single,'half':single[:len(single)//2],'no_trailer':single[:-8],'bad_crc':single[:-8]+bytes([single[-8]^1])+single[-7:]}
+          truth={}
+          for n in (1,1000,49981,60000,None):
+              ref=read(old,'read_gff3',Path('fly.gff3'),n,False)
+              assert not isinstance(ref,tuple) and len(ref)==min(n or 49981,49981)
+              truth[n]=ref
+          results=Counter()
+          for case,data in tails.items():
+              p.write_bytes(data)
+              for n in (1,1000,49981,60000,None):
+                  for api in apis:
+                      for arrow in ([True,False] if n is None else [True]):
+                          a,b=(read(m,api,p,n,arrow) for m in (old,new))
+                          results[(case,show(a),show(b))]+=1
+                          print('OUTCOME',case,n,api,'auto' if arrow else 'pandas',show(a),show(b))
+                          if case=='complete' or n is None:
+                              assert same(a,b),(case,n,api,arrow,show(a),show(b))
+                          if case!='complete' and (n is not None or not arrow):
+                              assert isinstance(a,tuple),(case,n,api,show(a))
+                          if n is not None and not isinstance(b,tuple):
+                              assert same(b,truth[n]),(case,n,api,show(b))
+                          if n is not None and isinstance(b,tuple):
+                              assert a[0]==b[0],(case,n,api,show(a),show(b))
+          print('TOTAL',sum(results.values()),results)
+          PY
