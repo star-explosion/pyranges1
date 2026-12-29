@@ -295,6 +295,24 @@ def test_read_gff3_reads_a_file_with_a_fasta_section(tmp_path, mode):
     assert pr.read_gff3(path, nrows=1)["ID"].tolist() == ["g1"]
 
 
+@pytest.mark.parametrize("compress", [False, True], ids=["plain", "gzip"])
+@pytest.mark.parametrize("prefix_len", range(1, len("##FASTA")))
+def test_read_gff3_fasta_directive_spans_scan_blocks(tmp_path, compress, prefix_len):
+    # Write bytes so newline translation cannot move the directive across the boundary.
+    comment = "#" + "x" * ((1 << 18) - len(GFF3_LINE) - 2 - prefix_len) + "\n"
+    data = (comment + GFF3_LINE + "##FASTA\n>chr1\nACGT\n").encode("ascii")
+    path = tmp_path / ("test.gff3.gz" if compress else "test.gff3")
+    path.write_bytes(gzip.compress(data) if compress else data)
+    assert pr.read_gff3(path, nrows=2)["ID"].tolist() == ["g1"]
+
+
+def test_read_gff3_checks_gzip_trailer_after_early_fasta(tmp_path):
+    path = write(tmp_path, GFF3_LINE + "##FASTA\n>chr1\n" + "ACGT\n" * 60000, "test.gff3", compress=True)
+    path.write_bytes(path.read_bytes()[:-8])
+    with pytest.raises(EOFError):
+        pr.read_gff3(path, nrows=1)
+
+
 def test_read_gff3_reads_an_empty_attribute_field(tmp_path, mode):
     path = write(tmp_path, "chr1\tsrc\tgene\t1\t10\t.\t+\t.\t\n" + GFF3_LINE, "test.gff3")
     frame = pr.read_gff3(path)
