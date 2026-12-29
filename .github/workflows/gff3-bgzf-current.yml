@@ -1,0 +1,172 @@
+name: Check marker splits, damaged BGZF members and fly annotation memory
+on:
+  push:
+    branches: ['verify/gff3-bgzf-a1fecb6']
+permissions:
+  contents: read
+jobs:
+  bgzf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {py: '3.12', pd: '2.3.3'}
+          - {py: '3.13', pd: '3.1.2'}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: a1fecb6c338687ed444b4d5e77dadb13e0ac66a5
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install and verify source
+        run: |
+          test "$(git rev-parse HEAD)" = a1fecb6c338687ed444b4d5e77dadb13e0ac66a5
+          test "$(git rev-parse HEAD^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^ HEAD
+          python -m pip install -e . pysam pyarrow 'pandas==${{ matrix.pd }}'
+          python -m pip check
+      - name: Test every FASTA marker split and time BGZF previews of a fly annotation
+        run: |
+          curl -fLsS --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o dmel.gff3
+          python -u - <<'PY'
+          import gc, gzip, importlib.metadata as md, platform, statistics, struct, subprocess, sys, time, types, zlib
+          from pathlib import Path
+          from unittest.mock import patch
+          import pandas as pd, pysam
+          from pyranges1 import readers as new
+          old=types.ModuleType('pyranges1.reference_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          source=subprocess.check_output(['git','show','HEAD^:pyranges1/readers.py'],text=True)
+          exec(compile(source,'reference_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),{k:md.version(k) for k in ['pandas','pyarrow','pysam','pyranges1']})
+          def compare(a,b):
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          def blocks(file,raw):
+              encoded=file.read_bytes()
+              starts=[]
+              pos=decoded=0
+              while pos<len(encoded):
+                  assert encoded[pos+12:pos+16]==b'BC\x02\x00'
+                  size=struct.unpack_from('<H',encoded,pos+16)[0]+1
+                  chunk=zlib.decompress(encoded[pos:pos+size],wbits=31)
+                  starts.append(decoded)
+                  assert raw[decoded:decoded+len(chunk)]==chunk
+                  decoded+=len(chunk)
+                  pos+=size
+              assert pos==len(encoded) and decoded==len(raw)
+              return starts
+          from collections import Counter
+          from contextlib import nullcontext
+          from tracemalloc import start, get_traced_memory, stop
+          def scan(m):
+              try:
+                  return m._gff3_records_before_fasta(file)
+              except (OSError,EOFError,zlib.error) as e:
+                  return type(e).__name__,str(e)
+          def encode(raw,cut):
+              with pysam.BGZFile(str(file),'wb') as stream:
+                  stream.write(raw[:cut])
+                  stream.flush()
+                  stream.write(raw[cut:])
+              offsets=blocks(file,raw)
+              assert cut in offsets
+              return offsets
+          print('CPU',next(line.strip() for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          print('INPUT',subprocess.check_output(['git','log','-2','--format=%H'],text=True).splitlines())
+          pairs=0
+          boundary=1<<18
+          for ending in (b'\n',b'\r\n'):
+              for n in range(8):
+                  head=ending.join([b'##gff-version 3',b'chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID=g1',b'chr1\tsrc\tgene\t30\t40\t.\t+\t.\tID=g2',b''])
+                  prefix=head+b'#'+b'x'*(boundary-n-len(head)-1-len(ending))+ending
+                  raw=prefix+b'##FASTA'+ending+b'>chr1'+ending+b'ACGT'*10+ending
+                  assert raw.index(b'##FASTA')==boundary-n
+                  file=Path('two.gff.gz' if n%2 else 'two.gff3.gz')
+                  encode(raw,boundary)
+                  assert scan(old)==scan(new)==2
+                  for method in ('read_gff3','read_gff'):
+                      for limit in (1,2,3,None):
+                          for fallback in ([False,True] if limit is None else [False]):
+                              vals=[]
+                              for m in (old,new):
+                                  with patch.object(m,'_pyarrow_csv',return_value=None) if fallback else nullcontext():
+                                      vals.append(getattr(m,method)(file,nrows=limit))
+                              compare(*vals)
+                              assert list(vals[1].ID)==['g1','g2'][:limit]
+                              assert list(vals[1].Start)==[9,29][:limit]
+                              pairs+=1
+          assert pairs==160
+          print('MATCH synthetic LF/CRLF BGZF pairs',pairs)
+          file=Path('broken.gff3.gz')
+          counts=Counter()
+          for cut in [1<<18,1<<24]:
+              line=b'chr1\tsrc\tgene\t10\t20\t.\t+\t.\tID=g1\n'
+              for delta in (-7,-6,-1,0,1):
+                  prefix=line+b'#'+b'x'*(cut+delta-len(line)-2)+b'\n'
+                  raw=prefix+b'##FASTA\n>chr1\n'+(b'AGCT'*20+b'\n')*13000
+                  offsets=encode(raw,cut)
+                  assert scan(old)==scan(new)==1
+                  data=file.read_bytes()
+                  spans=[]
+                  pos=0
+                  for start_at in offsets:
+                      end=pos+struct.unpack_from('<H',data,pos+16)[0]+1
+                      spans.append((pos,end))
+                      pos=end
+                  k=offsets.index(cut)
+                  for i in (k-1,k,k+1,len(offsets)-2):
+                      p,q=spans[i]
+                      assert q-p>28
+                      cases={'crc':data[:q-8]+bytes([data[q-8]^1])+data[q-7:],'cut':data[:q-8]}
+                      for label,damaged in cases.items():
+                          file.write_bytes(damaged)
+                          a,b=scan(old),scan(new)
+                          assert a==b,(cut,delta,i,label,a,b)
+                          counts[(cut,label,'returned' if a==1 else a[0])]+=1
+          assert sum(counts.values())==80
+          print('MATCH damaged BGZF scanner',dict(counts))
+          raw=Path('dmel.gff3').read_bytes()
+          assert len(raw)==9023416 and b'##FASTA' not in raw
+          file=Path('dmel.gff3.gz')
+          pysam.tabix_compress('dmel.gff3',str(file),force=True)
+          offsets=blocks(file,raw)
+          print('INPUT',len(raw),file.stat().st_size,len(offsets))
+          assert len(offsets)>100
+          versions=(old,new)
+          for limit in (1000,60000,None):
+              ref=old.read_gff3(file,nrows=limit)
+              assert len(ref)==(1000 if limit==1000 else 49981)
+              times=[[],[]]
+              for r in range(12):
+                  for k in (r%2,1-r%2):
+                      gc.collect()
+                      t=time.perf_counter_ns()
+                      result=versions[k].read_gff3(file,nrows=limit)
+                      dt=(time.perf_counter_ns()-t)/1e6
+                      compare(result,ref)
+                      del result
+                      if r>=2:times[k].append(dt)
+              peaks=[[],[]]
+              if limit==1000:
+                  for r in range(4):
+                      for k in (r%2,1-r%2):
+                          gc.collect()
+                          start()
+                          result=versions[k].read_gff3(file,nrows=limit)
+                          _,peak=get_traced_memory()
+                          stop()
+                          compare(result,ref)
+                          del result
+                          peaks[k].append(round(peak/2**20,3))
+                  print('METRIC peak_tracemalloc_MiB',peaks)
+              x,y=map(statistics.median,times)
+              print('RESULT',limit,'ms',round(x,3),round(y,3),'saved %',round(100*(1-y/x),2),'wins',sum(i>j for i,j in zip(*times)),'/10')
+              print('SAMPLES',limit,times)
+          PY
