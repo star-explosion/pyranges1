@@ -1,0 +1,145 @@
+name: Compare GFF3 previews from local paths and loopback HTTP
+on:
+  push:
+    branches: ['verify/gff3-auto-http-40c6162']
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 40c61622f63ec4a32927e4af9e6bd07d14dd1c54
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch three pinned GFF3 annotations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 40c61622f63ec4a32927e4af9e6bd07d14dd1c54
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s fly.gff3)" = 9023416
+      - name: Compare automatic detection and HTTP copies against direct file previews
+        run: |
+          set -euo pipefail
+          cat > preview.py <<'PY'
+          import gc, importlib.util, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          import pyranges1 as pr
+          import pyranges1.readers as readers
+          assert Path(readers.__file__).resolve() == Path('pyranges1/readers.py').resolve()
+          assert pr.read_gff is readers.read_gff and pr.read_gff3 is readers.read_gff3
+          assert readers._compiled_gff3_parser() is not None
+          assert importlib.util.find_spec('pyarrow') is None
+          mode, source, dest, tempdir = sys.argv[1:]
+          tempfile.tempdir = tempdir
+          read = pr.read_gff if mode == 'auto' else pr.read_gff3
+          gc.collect()
+          start=time.perf_counter_ns()
+          result = read(source, nrows=1000)
+          elapsed=(time.perf_counter_ns()-start)/1e6
+          rss=int(next(l for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')).split()[1])/1024
+          assert len(result) == 1000
+          assert not list(Path(tempdir).iterdir()), 'temporary download remained after URL read'
+          print(elapsed,rss)
+          result.to_pickle(dest)
+          PY
+          python -u - <<'PY'
+          import gzip, sys, subprocess, threading
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+          from statistics import median
+          from urllib.parse import urlsplit
+          import pandas as pd
+          here=Path.cwd()
+          copies=here/'copies'
+          copies.mkdir()
+          roots=(here.parent/'baseline', here)
+          paths=('sgd.gff3.gz','tair.gff3.gz','fly.gff3')
+          data={'/'+name:Path(name).read_bytes() for name in paths}
+          sent=[]
+          class Data(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_GET(self):
+                  key=urlsplit(self.path).path
+                  payload=data[key]
+                  self.send_response(200)
+                  self.send_header('Content-Type','application/octet-stream')
+                  self.send_header('Content-Length',str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+                  sent.append((key,len(payload)))
+          server=HTTPServer(('127.0.0.1',0),Data)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
+          tables=0
+          for name in paths:
+              payload=data['/'+name]
+              raw=gzip.decompress(payload) if name.endswith('.gz') else payload
+              offset=raw.find(b'##FASTA')
+              print('INPUT',name,len(payload),len(raw),'marker',offset)
+              expected=[]
+              for row in raw.split(b'\n'):
+                  if row.startswith(b'##FASTA'): break
+                  if not row.strip() or row.startswith(b'#'): continue
+                  col=row.split(b'\t')
+                  expected.append((col[0].decode(),col[2].decode(),int(col[3])-1,int(col[4])))
+                  if len(expected)==1000: break
+              assert len(expected)==1000
+              baseline=None
+              url=f'http://127.0.0.1:{server.server_port}/{name}?preview=1'
+              for mode in ('direct','auto','http'):
+                  source=url if mode=='http' else str(here/name)
+                  results=[[],[]]
+                  for i in range(-1,10):
+                      for v in ((0,1) if i%2==0 else (1,0)):
+                          dest=here/'frame.pkl'
+                          count=len(sent)
+                          cmd=[sys.executable,str(here/'preview.py'),mode,source,str(dest),str(copies)]
+                          measurement=list(map(float,subprocess.check_output(cmd,cwd=roots[v],text=True).split()))
+                          assert len(measurement)==2 and min(measurement)>0
+                          assert sent[count:]==([('/'+name,len(payload))] if mode=='http' else [])
+                          frame=pd.read_pickle(dest)
+                          if baseline is None: baseline=frame
+                          pd.testing.assert_frame_equal(frame,baseline,check_exact=True,check_categorical=True)
+                          cols=['Chromosome','Feature','Start','End']
+                          assert list(frame[cols].itertuples(index=False,name=None))==expected
+                          tables+=1
+                          if i>=0: results[v].append(measurement)
+                  for index,metric in enumerate(['ms','peak_MiB']):
+                      a,b=([r[index]for r in group] for group in results)
+                      print('RAW',name,mode,metric,a,b)
+                      print('RESULT',name,mode,metric,round(median(a),3),round(median(b),3),'paired %',round(median(100*(1-y/x)for x,y in zip(a,b)),3),'wins',sum(y<x for x,y in zip(a,b)))
+              print('HTTP',name,'requests',sum(k=='/'+name for k,_ in sent),'bytes per GET',len(payload))
+          server.shutdown()
+          server.server_close()
+          assert tables==198 and len(sent)==66
+          print('EQUAL',tables,'tables, independently verified four columns,',len(sent),'complete downloads, no temporary copies retained')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+          git -C ../baseline diff --exit-code HEAD -- pyranges1 tests
