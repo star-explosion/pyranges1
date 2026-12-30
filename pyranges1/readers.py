@@ -13,7 +13,7 @@ from pyranges1.core.pyranges_helpers import ensure_pyranges
 from pyranges1.core.remote import _is_url, _local_copy
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from types import ModuleType
 
     import pyarrow as pa
@@ -975,7 +975,7 @@ def read_gff3(
     else:
         # Records end where a ##FASTA section begins; its sequence lines are not
         # features. (They also send the pyarrow path here.)
-        fasta_at = _gff3_records_before_fasta(path)
+        fasta_at = _gff3_records_before_fasta(path, nrows)
         if fasta_at is not None:
             nrows = fasta_at if nrows is None else min(nrows, fasta_at)
         df_iter = pd.read_csv(
@@ -1011,17 +1011,23 @@ def read_gff3(
     return ensure_pyranges(df)
 
 
-def _gff3_records_before_fasta(path: Path) -> int | None:
-    """Count the records before a ``##FASTA`` line; None when there is none.
+def _gff3_records_before_fasta(path: Path, nrows: int | None = None) -> int | None:
+    """Count records up to the FASTA section or the row limit, if either is reached.
 
-    Most GFF3 files have no FASTA section, and a byte search says so without
-    parsing lines; only a file that has one is read line by line.
+    A plain-text preview only needs the first few records. For full reads,
+    search for the marker in blocks before counting lines. Gzip previews
+    also need the block scan to preserve the original checksum checks.
     """
     import gzip
 
     with path.open("rb") as fh:
         compressed = fh.read(2) == b"\x1f\x8b"
     opener = gzip.open if compressed else open
+    if not compressed and nrows:
+        with opener(path, "rb") as fh:
+            return _count_gff3_records(fh, nrows)
+
+    limit = None
     with opener(path, "rb") as fh:
         tail = b""
         # Search in small buffers, including directives spanning two reads.
@@ -1031,17 +1037,28 @@ def _gff3_records_before_fasta(path: Path) -> int | None:
             if not found:
                 found = b"##FASTA" in chunk or b"##FASTA" in tail + chunk[:6]
                 tail = chunk[-6:]
+                # A match inside a comment may still require reading to EOF.
+                # Only cap the count if a complete directive has already been read.
+                if found and nrows is not None and (b"\n##FASTA\n" in chunk or b"\n##FASTA\r\n" in chunk):
+                    limit = nrows
             if found and (not compressed or fh.tell() % (1 << 24) == 0):
                 break
         if not found:
             return None
-    records = 0
     with opener(path, "rb") as fh:
-        for line in fh:
-            if line.startswith(b"##FASTA"):
+        return _count_gff3_records(fh, limit)
+
+
+def _count_gff3_records(lines: "Iterable[bytes]", limit: int | None) -> int | None:
+    """Count feature lines, skipping comments and blank lines."""
+    records = 0
+    for line in lines:
+        if line.startswith(b"##FASTA"):
+            return records
+        if line.strip() and not line.startswith(b"#"):
+            records += 1
+            if records == limit:
                 return records
-            if line.strip() and not line.startswith(b"#"):
-                records += 1
     return None
 
 

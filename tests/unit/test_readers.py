@@ -303,12 +303,23 @@ def test_read_gff3_fasta_directive_spans_scan_blocks(tmp_path, compress, prefix_
     data = (comment + GFF3_LINE + "##FASTA\n>chr1\nACGT\n").encode("ascii")
     path = tmp_path / ("test.gff3.gz" if compress else "test.gff3")
     path.write_bytes(gzip.compress(data) if compress else data)
+    assert pr.read_gff3(path)["ID"].tolist() == ["g1"]
     assert pr.read_gff3(path, nrows=2)["ID"].tolist() == ["g1"]
 
 
 def test_read_gff3_checks_gzip_trailer_after_early_fasta(tmp_path):
     path = write(tmp_path, GFF3_LINE + "##FASTA\n>chr1\n" + "ACGT\n" * 60000, "test.gff3", compress=True)
     path.write_bytes(path.read_bytes()[:-8])
+    with pytest.raises(EOFError):
+        pr.read_gff3(path, nrows=1)
+
+
+def test_read_gff3_preview_checks_trailer_after_fasta_in_comment(tmp_path):
+    # The first 16 MiB contain a match but no directive, so the count must reach EOF.
+    path = tmp_path / "comment.gff3.gz"
+    first = gzip.compress((GFF3_LINE + "# see ##FASTA below\n").encode("ascii"))
+    padding = gzip.compress(b"#" + b"x" * (1 << 20) + b"\n")
+    path.write_bytes(first + padding * 16 + padding[:-8])
     with pytest.raises(EOFError):
         pr.read_gff3(path, nrows=1)
 
