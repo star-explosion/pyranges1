@@ -1,0 +1,77 @@
+name: Compare GFF3 preview counts at concatenated gzip boundaries
+on:
+  push:
+    branches: ['verify/gff3-count-boundaries-40c6162']
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13','3.14','3.15']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 40c61622f63ec4a32927e4af9e6bd07d14dd1c54
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Compare returned limits and exceptions for members at 16 MiB
+        run: |
+          python -u - <<'PY'
+          import ast, gzip, sys, subprocess, zlib
+          from pathlib import Path
+          from collections import Counter
+          print('PYTHON',sys.version,zlib.ZLIB_RUNTIME_VERSION)
+          def load(rev,expected):
+              sha=subprocess.check_output(['git','rev-parse',rev],text=True).strip()
+              assert sha==expected
+              print('COMMIT',rev,sha)
+              data=subprocess.check_output(['git','show',sha+':pyranges1/readers.py'])
+              fn,=[n for n in ast.parse(data).body if isinstance(n,ast.FunctionDef) and n.name=='_gff3_records_before_fasta']
+              environment={'Path':Path}
+              exec(compile(ast.Module([fn],[]),sha,'exec'),environment)
+              return environment[fn.name]
+          original=load('HEAD^^','4b74e9fc8228cd8c69ee44bdd5e606d7a8182242')
+          small=load('HEAD^','0470b1559d14945e174eb567dfd50f4927799237')
+          preview=load('HEAD','40c61622f63ec4a32927e4af9e6bd07d14dd1c54')
+          file=Path('data.gff3.gz')
+          def outcome(f):
+              try:
+                  n=f(file,1) if f is preview else f(file)
+              except (OSError,EOFError,zlib.error) as ex:
+                  return (type(ex).__name__,str(ex))
+              assert n is not None
+              return ('rows',min(1,n))
+          def pack(s):
+              return gzip.compress(s,compresslevel=1,mtime=0)
+          size=1<<24
+          start=b'chr1\tdemo\tgene\t1\t40\t.\t+\t.\tID=g1\n'*2
+          track=Counter()
+          deltas=[]
+          for term in [b'\n',b'\r\n']:
+              for offset in [-1,0,1]:
+                  end=b'\n##FASTA'+term
+                  raw=start+b'#'+b'c'*(size+offset-len(start)-1-len(end))+end
+                  assert len(raw)==size+offset
+                  for split in [1,8191,8192,16385,size-7003]:
+                      head=pack(raw[:split])
+                      tail=pack(raw[split:])
+                      extra=pack(b'>chr1\n'+b'A'*8192+b'\n')
+                      # A stream cut during the last block, a missing trailer and a short next member.
+                      for label,body in [('ok',tail+extra),('cut',tail[:-12]),('no_trailer',tail[:-8]),('header',tail+extra[:4]),('next',tail+extra[:-10]),('empty',tail+pack(b'')+extra[:7])]:
+                          file.write_bytes(head+body)
+                          vals=[outcome(f)for f in (original,small,preview)]
+                          track[vals[0][0]]+=1
+                          if len(set(vals))>1:
+                              deltas.append((term,offset,split,label,vals))
+                          if label=='ok':assert vals==[('rows',1)]*3
+          print('CASES',sum(track.values()),track,'DIFFERENCES',len(deltas))
+          for bad in deltas[:6]:print('DIFF',bad)
+          assert sum(track.values())==180 and track['EOFError'] and not deltas
+          PY
