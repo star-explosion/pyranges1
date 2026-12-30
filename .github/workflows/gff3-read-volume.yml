@@ -1,0 +1,198 @@
+name: Trace bytes read by direct and auto-detected GFF3 previews
+on:
+  push:
+    branches: ['verify/gff3-read-volume-2384b5e']
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2384b5e7975d3287236d471f36794288276c83e0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch three pinned GFF3 annotations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 2384b5e7975d3287236d471f36794288276c83e0
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s fly.gff3)" = 9023416
+
+      - name: Count successful reads of each input and compare every preview
+        run: |
+          set -euo pipefail
+          if ! command -v strace >/dev/null; then
+            mkdir -p .trace-deps/lists/partial
+            apt-get -o Dir::State::Lists="$PWD/.trace-deps/lists" -o APT::Update::Post-Invoke::= -q update
+            apt-get -o Dir::State::Lists="$PWD/.trace-deps/lists" download strace
+            dpkg-deb -x strace_*.deb .trace-deps
+            export PATH="$PWD/.trace-deps/usr/bin:$PATH"
+          fi
+          strace -V
+          python -u - <<'PY'
+          import gzip
+          import importlib.util
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import subprocess as sp
+          import sys
+          import pandas as pd
+          from pandas.testing import assert_frame_equal
+
+          assert pd.__version__ == '3.1.2' and importlib.util.find_spec('pyarrow') is None
+          print("ENV",platform.platform(),sys.version,pd.__version__)
+          root=Path.cwd()
+          old=root.parent/'baseline'
+          samples=root/'samples'
+          samples.mkdir()
+          for key in ['sgd','tair']:
+              gz=samples/(key+'.gff3.gz')
+              shutil.copyfile(root/gz.name,gz)
+              with gzip.open(gz,'rb') as g, gz.with_suffix('').open('wb') as f:
+                  shutil.copyfileobj(g,f)
+          shutil.copyfile(root/'fly.gff3',samples/'fly.gff3')
+          # Build three valid GFF3 files, each an exact prefix of the next.
+          big=samples/'s1000000.gff3'
+          with big.open('wb') as f:
+              f.write(b'##gff-version 3\n')
+              for i in range(1000000):
+                  f.write(f"chr1\tsynthetic\tgene\t{i*10+1}\t{i*10+9}\t.\t+\t.\tID=g{i}\n".encode())
+                  if i+1 in (1000,10000,100000):
+                      f.flush()
+                      if i==999:
+                          prefix=big.read_bytes()
+                      else:
+                          shutil.copyfile(big,samples/f's{i+1}.gff3')
+          # Include a wide first row, and a file shorter than the preview with a long FASTA tail.
+          with (samples/'wide.gff3').open('wb') as f:
+              f.write(prefix.replace(b'ID=g0\n',b'ID=g0;Note='+b'x'*400000+b'\n'))
+              with (samples/'s100000.gff3').open('rb') as s:
+                  assert s.read(len(prefix))==prefix
+                  shutil.copyfileobj(s,f)
+          with (samples/'stop.gff3').open('wb') as f:
+              f.write(b''.join(prefix.splitlines(keepends=True)[:8]))
+              f.write(b'##FASTA\n>chr1\n'+(b'ATCG'*20+b'\n')*60000)
+          print('SYNTHETIC_PREFIX',len(prefix))
+          paths=sorted(samples.glob('*.gff3*'))
+          assert len(paths)==10
+          for path in paths:
+              with path.open('rb') as f:
+                  if path.name.startswith('s1'):
+                      assert f.read(len(prefix))==prefix
+              print('INPUT',path.name,path.stat().st_size)
+          driver="""
+          from pathlib import Path
+          import sys
+          import pandas as pd
+          import pyranges1 as pr
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          api,folder,out=sys.argv[1:]
+          fn=getattr(pr,api)
+          assert fn is getattr(readers,api)
+          for file in sorted(Path(folder).glob('*.gff3*')):
+              x=fn(str(file),nrows=1000)
+              assert isinstance(x, pr.PyRanges)
+              assert len(x)==(7 if file.name=='stop.gff3' else 1000)
+              if file.name.startswith('s1') or file.name in ('stop.gff3','wide.gff3'):
+                  assert x.Start.tolist()==[i*10 for i in range(len(x))]
+                  assert x.End.tolist()==[i*10+9 for i in range(len(x))]
+              pd.DataFrame(x).to_pickle(Path(out)/file.name)
+          """
+          def trace(cmd,where,log,files):
+              # Follow this invocation and count only returned bytes for our named inputs.
+              flags=['strace','-f','-qq','-yy','-s','0','-o',str(log),'-e','trace=open,openat,openat2,read,readv,pread64,preadv,preadv2,close,mmap,sendfile,copy_file_range,splice,io_uring_enter']
+              for file in files:
+                  flags.extend(['-P',str(file)])
+              sp.run(flags+cmd,check=True,cwd=where)
+              sessions={file.name:[]for file in files}
+              active={}
+              for row in log.read_text().splitlines():
+                  if not row.strip() or '--- SIG' in row:continue
+                  m=re.match(r'^\s*(\d+)\s+(\w+)\(.*\)\s+=\s+(\d+)(?:<.*>)?$',row)
+                  assert m, row[:220]
+                  pid,op,val=m.groups()
+                  hits=[p.name for p in files if '<'+str(p)+'>' in row]
+                  assert len(hits)==1, row[:220]
+                  name=hits[0]
+                  if op in ('open','openat','openat2'):
+                      assert 'O_RDONLY' in row and val not in active, row[:220]
+                      active[val]=(name,[0,0])
+                      sessions[name].append(active[val][1])
+                  else:
+                      assert op in ('read','close'),row[:220]
+                      fd=re.search(r'\((\d+)<',row)[1]
+                      assert active[fd][0]==name
+                      if op=='close':
+                          assert val=='0'
+                          del active[fd]
+                      else:
+                          active[fd][1][0]+=int(val)
+                          active[fd][1][1]+=1
+              assert not active and all(v and sum(n for n,_ in v)>0 for v in sessions.values())
+              return sessions
+
+          cal=[samples/'fly.gff3']
+          seen=trace([sys.executable,'-c',"import sys; open(sys.argv[1],'rb').read()",str(cal[0])],root,root/'control.strace',cal)
+          print('CONTROL',seen)
+          assert sum(n for n,_ in seen['fly.gff3'])==cal[0].stat().st_size
+          frames={}
+          totals={}
+          for api in ('read_gff3','read_gff'):
+              for label,where in [('upstream',old),('candidate',root)]:
+                  dest=root/(label+'_'+api)
+                  dest.mkdir()
+                  hits=trace([sys.executable,'-c',driver,api,str(samples),str(dest)],where,root/(dest.name+'.strace'),paths)
+                  print('TRACED',api,label)
+                  for path in paths:
+                      name=path.name
+                      frame=pd.read_pickle(dest/name)
+                      if name not in frames:frames[name]=frame
+                      assert_frame_equal(frame,frames[name],check_exact=True,check_index_type=True,check_column_type=True)
+                      sessions=hits[name]
+                      amount=sum(n for n,_ in sessions)
+                      totals[api,label,name]=amount
+                      print('READ',api,label,name,amount,[n for n,_ in sessions],sum(n for _,n in sessions),len(frame))
+          for a,b in [('sgd.gff3','sgd.gff3.gz'),('tair.gff3','tair.gff3.gz'),('s10000.gff3','s100000.gff3'),('s10000.gff3','s1000000.gff3')]:
+              assert_frame_equal(frames[a],frames[b],check_exact=True,check_index_type=True,check_column_type=True)
+          for api in ('read_gff3','read_gff'):
+              for path in paths:
+                  x,y=[totals[api,l,path.name]for l in ('upstream','candidate')]
+                  print('VOLUME',api,path.name,path.stat().st_size,x,y,round((1-y/x)*100,3))
+              for label in ('upstream','candidate'):
+                  x=[totals[api,label,f's{n}.gff3']for n in (10000,100000,1000000)]
+                  print('SCALE',api,label,x)
+          print('MATCH',len(paths)*4,'tables plus four pairwise input equivalence checks')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+          git -C ../baseline diff --exit-code HEAD -- pyranges1 tests
