@@ -1,0 +1,197 @@
+name: Compare uncompressed GFF3 limits and check pending changelogs
+on:
+  push:
+    branches: ['verify/gff3-plain-cost-2384b5e']
+permissions:
+  contents: read
+jobs:
+  preview:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 2384b5e7975d3287236d471f36794288276c83e0
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch three pinned GFF3 annotations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 2384b5e7975d3287236d471f36794288276c83e0
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s fly.gff3)" = 9023416
+      - name: Inspect release notes for overlap without running code from pull requests
+        run: |
+          python -u - <<'PY'
+          import itertools, subprocess as sp
+          from pathlib import Path
+          def git(*args):
+              return sp.check_output(['git',*args])
+          def fetched(url,branch,sha):
+              git('fetch','--no-tags','--depth=2',url,branch)
+              assert git('rev-parse','FETCH_HEAD').decode().strip()==sha
+              print("VERIFIED",branch,sha)
+          fetched('https://github.com/star-explosion/pyranges1.git','refs/heads/perf/gff3-bounded-preview','40c61622f63ec4a32927e4af9e6bd07d14dd1c54')
+          peers={227: '2deb23f50a0675fddd1a94c66845e5b99cec5779', 231: 'f99d91a50fd49699d767eb03d5b1d24b3697f74e'}
+          for key,sha in peers.items():
+              fetched('https://github.com/pyranges/pyranges1.git',f'refs/pull/{key}/head',sha)
+          bullet_sets=[]
+          for doc in ('CHANGELOG.txt','README.md'):
+              text=git('show','HEAD^^:'+doc)
+              header=b'# 1.5.3 (26.12.26)'
+              assert text.count(header)==1
+              mark=b'# Unreleased\n'
+              left,right=text.split(header)
+              Path('common').write_bytes(text)
+              bullets={}
+              for key,sha in [('candidate','HEAD'),*peers.items()]:
+                  part=git('show',sha+':'+doc)
+                  extra=part.removeprefix(left).removesuffix(header+right)
+                  assert part==left+extra+header+right
+                  assert extra.startswith(mark+b'- ') and extra.endswith(b'\n\n') and extra.count(b'\n')==3
+                  bullets[key]=extra[len(mark):-1]
+                  Path(str(key)).write_bytes(part)
+                  if key!='candidate':
+                      result=sp.run(['git','merge-file','-p','--diff3','candidate','common',str(key)],capture_output=True)
+                      assert result.returncode==1 and result.stdout.count(b'<<<<<<< ')==1
+                      print('CONFLICT',doc,key,result.returncode)
+              bullet_sets.append(bullets)
+              for order in itertools.permutations(bullets):
+                  merged=left+mark+b''.join(bullets[key] for key in order)+b'\n'+header+right
+                  assert merged.count(mark)==1 and all(merged.count(v)==1 for v in bullets.values())
+              print('RESOLVED',doc,'all six orders preserve all three bullets exactly once')
+          assert bullet_sets[0]==bullet_sets[1]
+          print('IDENTICAL release entries in both files')
+          PY
+      - name: Compare plain files with and without the FASTA directive
+        run: |
+          python -u - <<'PY'
+          import builtins, gc, gzip, itertools, random, statistics, subprocess as sp, sys, time, types
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          from pyranges1 import readers as new
+          def source(rev):
+              src=sp.check_output(['git','show',rev+':pyranges1/readers.py'])
+              if rev=='HEAD':
+                  assert Path(new.__file__).read_bytes()==src
+                  return new
+              m=types.ModuleType('pyranges1.sample_'+rev.replace('^','p'))
+              m.__file__=new.__file__
+              m.__package__='pyranges1'
+              sys.modules[m.__name__]=m
+              exec(compile(src,m.__file__,'exec'),m.__dict__)
+              return m
+          mods=[source(rev) for rev in ('HEAD^^','40c61622f63ec4a32927e4af9e6bd07d14dd1c54','HEAD')]
+          print('ENV',sys.version,pd.__version,np.__version)
+          print('ORDER upstream, earlier draft, candidate')
+          def equal(a,b):
+              assert type(a)==type(b)
+              pd.testing.assert_frame_equal(pd.DataFrame(a),pd.DataFrame(b),check_exact=True,check_index_type=True,check_column_type=True)
+          line=b'chr1\tsrc\tgene\t1\t10\t.\t+\t.\tID=g1'
+          path=Path('edge.gff3')
+          count=0
+          for sep,pad,end in itertools.product([b'\n',b'\r\n'],[11,262143,300000],[b'',b'##FASTA\n>chr1\nACGT\n']):
+              path.write_bytes(sep.join([b'##gff-version 3',b'#'+b'z'*pad,b'',line,b'# x ##FASTA',b' ',line[:-1]+b'2',end]))
+              for limit in [None,0,1,2,3,-1,1.0,np.int64(1),1000000]:
+                  vals=[]
+                  for m in mods:
+                      try:
+                          vals.append(m.read_gff3(path,nrows=limit))
+                      except (TypeError,ValueError,OverflowError,IndexError) as e:
+                          vals.append((type(e),str(e)))
+                  if isinstance(vals[0],tuple):
+                      assert vals[1]==vals[2]==vals[0]
+                  else:
+                      equal(vals[0],vals[1])
+                      equal(vals[0],vals[2])
+                  count+=1
+          print('BOUNDARY',count,'same results or errors across three revisions')
+          orders=list(itertools.permutations(range(3)))
+          random.Random(4321).shuffle(orders)
+          total=0
+          for stem in ['sgd','tair','fly']:
+              path=Path(stem+'.gff3')
+              if stem!='fly':
+                  path.write_bytes(gzip.decompress(Path(str(path)+'.gz').read_bytes()))
+              assert (b'##FASTA' in path.read_bytes())==(stem=='sgd')
+              print('INPUT',path,path.stat().st_size)
+              limits=[1,1000]+([20000,1000000,None] if stem=='fly' else [1000000] if stem=='sgd' else [])
+              for limit in limits:
+                  if limit and limit<=1000:
+                      expected=0
+                      with path.open('rb') as f:
+                          for row in f:
+                              assert not row.startswith(b'##FASTA')
+                              if row.strip() and not row.startswith(b'#'):
+                                  expected+=1
+                              if expected==limit: break
+                          offset=f.tell()
+                      calls=[]
+                      def track(*a,**kw):
+                          handle=builtins.open(*a,**kw)
+                          calls.append(handle)
+                          return handle
+                      new.open=track
+                      try:
+                          assert new._gff3_records_before_fasta(path,limit)==limit
+                      finally:
+                          del new.open
+                      assert len(calls)==1 and calls[0].closed
+                      consumed=[]
+                      original=new._count_gff3_records
+                      def observed(lines,cap):
+                          value=original(lines,cap)
+                          consumed.append(lines.tell())
+                          return value
+                      new._count_gff3_records=observed
+                      try:
+                          assert new._gff3_records_before_fasta(path,limit)==limit
+                      finally:
+                          new._count_gff3_records=original
+                      assert consumed==[offset]
+                      print('READ',stem,limit,offset,'logical bytes')
+                  samples=[[],[],[]]
+                  for batch,order in enumerate([(0,1,2)]+orders):
+                      tabs=[None]*3
+                      for idx in order:
+                          gc.collect()
+                          t=time.perf_counter_ns()
+                          tabs[idx]=mods[idx].read_gff3(path,nrows=limit)
+                          elapsed=(time.perf_counter_ns()-t)/1e6
+                          if batch: samples[idx].append(elapsed)
+                      equal(tabs[0],tabs[1])
+                      equal(tabs[0],tabs[2])
+                      total+=3
+                      rows=len(tabs[0])
+                      del tabs
+                  assert rows>0 and (not limit or rows<=limit)
+                  for batch in samples:print('RAW',stem,limit,[round(t,5) for t in batch])
+                  med=[round(statistics.median(batch),3) for batch in samples]
+                  wins=[sum(b<a for a,b in zip(batch,samples[2])) for batch in samples[:2]]
+                  print('TIMING',stem,limit,'rows',rows,'median_ms',med,'wins',wins)
+          print('EQUAL',total,'plain file tables')
+          PY
