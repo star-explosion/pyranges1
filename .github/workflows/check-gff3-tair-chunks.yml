@@ -1,0 +1,172 @@
+name: Check TAIR10 feature tables across pandas chunk boundaries
+on:
+  push:
+    branches: ['verify/gff3-tair-chunks-4d9bb65']
+permissions:
+  contents: read
+jobs:
+  blocks:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ['pandas', 'arrow']
+    env:
+      BACKEND: ${{ matrix.backend }}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch the pinned TAIR10 annotation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          if [[ "$BACKEND" == arrow ]]; then python -m pip install -q pyarrow==27.0.0; fi
+          python - <<'PY'
+          from pathlib import Path
+          import gzip,importlib.util,os
+          assert (importlib.util.find_spec('pyarrow') is not None)==(os.environ['BACKEND']=='arrow')
+          source=gzip.decompress(Path('tair.gff3.gz').read_bytes())
+          assert b'##FASTA' not in source
+          Path('tair.gff3').write_bytes(source)
+          rows=[row for row in source.splitlines() if row.strip() and not row.startswith(b'#')]
+          assert len(rows)>200001
+          print('SOURCE',len(source),len(rows),rows[0][:65],rows[-1][:65])
+          Path('records').write_text(str(len(rows)))
+          # A separate test fixture puts the FASTA directive after 100,001 real rows.
+          sample=b'##gff-version 3\n'+b'\n'.join(rows[:100001])+b'\n'
+          spaces=(-(len(sample)+2+3))%(1<<18)
+          end=sample+b'#'+b'x'*spaces+b'\n'
+          assert len(end)%(1<<18)==(1<<18)-3
+          mixed=end+b'##FASTA\n>Chr1\nACGT\n'
+          Path('marker.gff3').write_bytes(mixed)
+          Path('marker.gff3.gz').write_bytes(gzip.compress(mixed))
+          PY
+      - name: Check exact tables and independently read the four coordinate fields
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os,sys,gc,types,subprocess
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          import pyranges1 as pr
+          from pyranges1 import readers as new
+          assert pr.read_gff3 is new.read_gff3
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          assert new._compiled_gff3_parser() is not None
+          print('ENV',os.environ['BACKEND'],sys.version,pd.__version__,np.__version__)
+          old=types.ModuleType('pyranges1.before')
+          old.__package__='pyranges1'
+          old.__file__=str(Path('../baseline/pyranges1/readers.py').resolve())
+          sys.modules[old.__name__]=old
+          src=subprocess.check_output(['git','show','HEAD^^:pyranges1/readers.py'])
+          assert src==Path(old.__file__).read_bytes()
+          exec(compile(src,old.__file__,'exec'),old.__dict__)
+          count=int(Path('records').read_text())
+          def reference():
+              with Path('tair.gff3').open('rb') as f:
+                  for row in f:
+                      if row.startswith(b'#') or not row.strip():continue
+                      fields=row.split(b'\t')
+                      assert len(fields)==9
+                      yield fields[0].decode(), fields[2].decode(), int(fields[3])-1, int(fields[4])
+          truth=pd.DataFrame.from_records(reference(),columns=['Chromosome','Feature','Start','End'])
+          assert len(truth)==count
+          def validate(a,b,n):
+              assert type(a)==type(b) and len(a)==n and a.index.equals(pd.RangeIndex(n))
+              pd.testing.assert_frame_equal(pd.DataFrame(a),pd.DataFrame(b),check_exact=True,check_categorical=True,check_index_type=True,check_column_type=True)
+              for col in ('Chromosome','Feature','Strand'):
+                  assert isinstance(b[col].dtype,pd.CategoricalDtype)
+                  assert b[col].cat.categories.tolist()==sorted(b[col].cat.categories)
+              for col in truth:
+                  assert np.array_equal(truth[col].to_numpy(copy=False)[:n],b[col].to_numpy(copy=False)),col
+          checks=0
+          for name,maximum in [('tair',count),('marker',100001)]:
+              limits=[99999,100000,100001,100002,maximum+1,None]
+              if name=='tair':limits.extend([199999,200000,200001,maximum-1,maximum])
+              for suffix in ['.gff3','.gff3.gz']:
+                  path=Path(name+suffix)
+                  for limit in limits:
+                      a=old.read_gff3(path,nrows=limit)
+                      b=new.read_gff3(path,nrows=limit)
+                      validate(a,b,maximum if limit is None else min(limit,maximum))
+                      print('EQUAL',path,limit,len(b),len(b.columns))
+                      del a,b
+                      gc.collect()
+                      checks+=1
+          print('PASS',checks,'table pairs and independent ordered coordinates')
+          PY
+      - name: Time plain and gzip reads in fresh Python processes
+        if: matrix.backend == 'pandas'
+        run: |
+          set -euo pipefail
+          cat > read.py <<'PY'
+          import sys,os,gc,time
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          import pyranges1 as pr
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          assert readers._compiled_gff3_parser() is not None
+          file,limit,expected=sys.argv[1:]
+          limit=None if limit=='None'else int(limit)
+          gc.collect()
+          start=time.perf_counter_ns()
+          frame=pr.read_gff3(file,nrows=limit)
+          elapsed=(time.perf_counter_ns()-start)/1e6
+          peak=int(next(row for row in Path('/proc/self/status').read_text().splitlines() if row.startswith('VmHWM:')).split()[1])/1024
+          assert len(frame)==int(expected)
+          print(elapsed,peak,len(frame),len(frame.columns))
+          PY
+          python -u - <<'PY'
+          import sys,subprocess,json
+          from statistics import median
+          from pathlib import Path
+          root=Path.cwd()
+          size=int(Path('records').read_text())
+          for suffix in ['.gff3','.gff3.gz']:
+              file=str(root/('tair'+suffix))
+              for limit in [1000,100001,None]:
+                  rows=[]
+                  for i in range(-1,6):
+                      pair=[None,None]
+                      for j in ([0,1] if i%2==0 else [1,0]):
+                          where=[root.parent/'baseline',root][j]
+                          cmd=[sys.executable,str(root/'read.py'),file,str(limit),str(size if limit is None else limit)]
+                          out=subprocess.check_output(cmd,cwd=where,text=True)
+                          pair[j]=list(map(float,out.strip().splitlines()[-1].split()))
+                          assert len(pair[j])==4
+                      assert pair[0][2:]==pair[1][2:]
+                      if i>=0:rows.append(pair)
+                  print('RAW',suffix,limit,json.dumps(rows))
+                  for k,label in enumerate(['ms','MiB']):
+                      pairs=[(v[0][k],v[1][k])for v in rows]
+                      a,b=zip(*pairs)
+                      print('RESULT',suffix,limit,label,round(median(a),3),round(median(b),3),round(median(100*(1-y/x)for x,y in pairs),3),sum(x>y for x,y in pairs))
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+          git -C ../baseline diff --exit-code HEAD -- pyranges1 tests
