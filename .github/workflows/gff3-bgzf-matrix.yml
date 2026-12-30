@@ -1,0 +1,1132 @@
+name: Verify GFF3 previews and compare BGZF outputs and errors, including nrows=0
+on:
+  push:
+    branches: ['verify/gff3-bgzf-matrix-4d9bb65']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Prepare upstream environment
+        run: tox --notest
+      - name: Run upstream checks and interval oracles
+        run: tox --skip-pkg-install -- tests/oracle
+  compare:
+    if: github.repository == 'star-explosion/pyranges1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { py: '3.12', pd: '2.3.3' }
+          - { py: '3.13', pd: '3.1.2' }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '${{ matrix.py }}'
+      - name: Check the exact revision and run the reader suite
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          python -m pip install -e . pytest pyarrow fsspec pyfaidx pybigtools pysam 'pandas==${{ matrix.pd }}'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare complete files and single-member gzip behavior
+        run: |
+          set -euo pipefail
+          host=https://raw.githubusercontent.com
+          curl -fsSL --retry 3 "$host/BioJulia/BioFmtSpecimens/a88ddc9ceca014f47716406f0ede706a70bbbe49/GFF3/only_fasta.gff3" -o only.gff3
+          curl -fsSL --retry 3 "$host/sanger-pathogens/Roary/0ed3d0fb8abc4feb7b438158b33fa57812f56fa7/t/data/real_data_1.gff" -o roary.gff3
+          curl -fsSL --retry 3 "$host/genometools/genometools/8cff3363b7f0f395b93dd12cd67dbf7e6804109e/testdata/standard_fasta_example.gff3" -o standard.gff3
+          curl -fsSL --retry 3 "$host/NAL-i5K/GFF3toolkit/c330551e0beaca858d4543f245da51cbf53ba858/example_file/new_models.gff3" -o models.gff3
+          curl -fsSL --retry 3 "$host/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff" -o fly.gff3
+          test "$(stat -c %s fly.gff3)" = 9023416
+          test "$(stat -c %s models.gff3)" = 1700110
+          test "$(stat -c %s roary.gff3)" = 145749
+          test "$(stat -c %s standard.gff3)" = 1577
+          test "$(stat -c %s only.gff3)" = 32
+          python -u - <<'PY'
+          import gzip, subprocess, types, sys, zlib
+          from pathlib import Path
+          from collections import Counter
+          import platform, contextlib
+          from unittest.mock import patch
+          import pandas as pd
+          import pyarrow
+          from pyranges1 import readers as new
+          old=types.ModuleType('pyranges1.before_readers')
+          old.__package__='pyranges1'
+          sys.modules[old.__name__]=old
+          exec(compile(subprocess.check_output(['git','show','HEAD^^:pyranges1/readers.py']),'before_readers.py','exec'),old.__dict__)
+          assert Path(new.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          print('ENV',platform.python_version(),pd.__version__,pyarrow.__version__)
+          apis=['read_gff3','read_gff']
+          def read(m,method,path,n,arrow=True):
+              with contextlib.nullcontext() if arrow else patch.object(m,'_pyarrow_csv',return_value=None):
+                  try:
+                      return getattr(m,method)(path,nrows=n)
+                  except (ValueError,EOFError,OSError,IndexError,KeyError,TypeError,StopIteration,zlib.error) as exc:
+                      return (type(exc).__name__,str(exc))
+          def same(a,b):
+              if isinstance(a,tuple) or isinstance(b,tuple):
+                  return isinstance(a,tuple) and isinstance(b,tuple) and a==b
+              pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+              return True
+          def show(a):
+              return a[0] if isinstance(a,tuple) else f'rows={len(a)}'
+          import gc,time,tracemalloc,statistics,itertools
+          print('CPU',next(line.strip() for line in Path('/proc/cpuinfo').read_text().splitlines() if 'model name' in line))
+          versions=[old,new]
+          print('ORDER master candidate')
+          for split in range(8):
+              for gz in [False,True]:
+                  p=Path('marker.gff3'+('.gz' if gz else ''))
+                  data=b'#'+b' '*(2**18-2-split)+b'\n##FASTA\n>seq\nACGT\n'
+                  p.write_bytes(gzip.compress(data,mtime=0) if gz else data)
+                  assert old._gff3_records_before_fasta(p)==new._gff3_records_before_fasta(p)==0
+          print('MATCH 16 marker positions')
+          fly=Path('fly.gff3').read_bytes()
+          files=[Path(n+'.gff3')for n in ('fly','roary','standard','only','models')]
+          for src in files:
+              raw=src.read_bytes()
+              packed=src.with_suffix('.gff3.gz')
+              packed.write_bytes(gzip.compress(raw,mtime=0))
+              for p in [src,packed]:
+                  for api in (apis if src.stem!='only'else ['read_gff3']):
+                      for limit in (1,1000,None):
+                          r=read(old,api,p,limit)
+                          for ver in versions[1:]:
+                              assert same(r,read(ver,api,p,limit)),(p,api,limit)
+          print('MATCH 54 intact cases on five fixtures')
+          seed=fly.splitlines(keepends=True)
+          line=next(z for z in seed if z.strip() and not z.startswith(b'#'))
+          short=b'##gff-version 3\n'+line+b'##FASTA\n>example\n'
+          dna=(b'ACGT'*20+b'\n')*20000
+          p=Path('damaged.gff3.gz')
+          for label,raw in [('fly',fly),('early_marker',short+dna),('late_marker',fly+b'\n##FASTA\n>seq\n'+dna)]:
+              single=gzip.compress(raw,mtime=0)
+              first=gzip.compress(raw[:len(raw)//2],mtime=0)
+              second=gzip.compress(raw[len(raw)//2:],mtime=0)
+              def corrupt(data):
+                  return data[:-8]+bytes([data[-8]^1])+data[-7:]
+              for case,blob in [('ok',single),('short',single[:len(single)//2]),('no_tail',single[:-8]),('crc',corrupt(single)),('first_crc',corrupt(first)+second),('second_crc',first+corrupt(second))]:
+                  p.write_bytes(blob)
+                  for n in [1,1000]:
+                      for api in apis:
+                          outcomes=[read(v,api,p,n) for v in versions]
+                          print('DAMAGE',label,case,api,n,*map(show,outcomes))
+                          if case=='ok':assert all(same(outcomes[0],o) for o in outcomes[1:])
+                          assert same(outcomes[0],outcomes[1]),(label,case,n,api)
+          for offset in (-9,-7,-6,-1,0,1,2**18-4):
+              boundary=1<<24
+              block=line+b'#'+b'x'*(boundary+offset-2-len(line))+b'\n'
+              assert len(block)==boundary+offset
+              raw=block+b'##FASTA\n>seq\n'+dna
+              single=gzip.compress(raw,compresslevel=1,mtime=0)
+              one=gzip.compress(raw[:boundary],compresslevel=1,mtime=0)
+              two=gzip.compress(raw[boundary:],compresslevel=1,mtime=0)
+              for case,data in [('intact',single),('short',single[:-8]),('bad_crc',corrupt(single)),('first',corrupt(one)+two),('last',one+corrupt(two))]:
+                  p.write_bytes(data)
+                  def scan(m):
+                      try:
+                          return m._gff3_records_before_fasta(p)
+                      except (OSError,EOFError,zlib.error) as exc:
+                          return (type(exc).__name__,str(exc))
+                  a,b=map(scan,(old,new))
+                  assert a==b,(offset,case,a,b)
+                  assert a==1 or isinstance(a,tuple)
+                  print('BOUNDARY',offset,case,a if a==1 else a[0])
+          print('MATCH 35 checks at 16 MiB')
+          def one(s):return gzip.compress(s,compresslevel=1,mtime=0)
+          # A real marker, a quoted comment, or a partial line in the final read.
+          plain=b'chr1\tdemo\tgene\t1\t40\t.\t+\t.\tID=g1\n'
+          entry=b'##gff-version 3\n'+plain
+          path=Path('edge.gff3.gz')
+          pad=one(b'#'+b'a'*(1<<20)+b'\n')
+          badpad=pad[:-8]
+          seen=Counter()
+          def compare(label,data):
+              path.write_bytes(data)
+              for api in apis:
+                  for n in [1,2]:
+                      a,b=[read(v,api,path,n) for v in versions]
+                      assert same(a,b),(label,api,n,show(a),show(b))
+                      if isinstance(a,tuple):seen[a[0]]+=1
+                      else:seen['ok']+=1
+              print('EDGE',label,show(read(old,'read_gff3',path,1)))
+          for kind,start in [('fake',entry+b'# see ##FASTA in a comment\n'),('real',entry+b'##FASTA\n>chr1\n'),('real_crlf',entry+b'##FASTA\r\n>chr1\r\n')]:
+              compare(kind,one(start)+pad*16+badpad)
+          for offset in (-10,-9,-8,-7,-6,-1,0,1):
+              segment=entry+b'#'+b'g'*(boundary+offset-len(entry)-2)+b'\n'+b'##FASTA\n>chr1\n'
+              assert segment.index(b'##FASTA')==boundary+offset
+              raw=segment+b'ACGT\n'*110000
+              enc=one(raw)
+              compare(('crc',offset),corrupt(enc))
+              compare(('split',offset),one(raw[:boundary-8193])+one(raw[boundary-8193:])[:-8])
+              compare(('pad',offset),one(raw[:boundary])+b'\0'*17+one(b'')+one(raw[boundary:])[:-8])
+          print('EQUIVALENT',seen)
+          assert sum(seen.values())==108 and seen['ok'] and seen['EOFError']
+          # Verify the regression would flag the simpler limit on all matches.
+          import inspect
+          message=inspect.getsource(new._gff3_records_before_fasta)
+          bad=message.replace('    limit = None','    limit = nrows')
+          assert bad!=message
+          scope=dict(vars(new))
+          exec(compile(bad,'no_directive_check.py','exec'),scope)
+          path.write_bytes(one(entry+b'# see ##FASTA below\n')+pad*16+badpad)
+          assert scope['_gff3_records_before_fasta'](path,1)==1
+          assert read(new,'read_gff3',path,1)[0]=='EOFError'
+          print('MUTANT premature return detects no error, candidate sees the truncated member')
+          for line_end in [b'\n',b'\r\n']:
+              for leading in [b'# hello\n\n',b'\n \n##gff-version 3\n',b'']:
+                  template=leading+plain+plain.replace(b'g1',b'g2')+b'\n##FASTA'+line_end+b'>chr1'+line_end+b'GGGG'+line_end
+                  for a in [False,True]:
+                      file=Path('tiny.gff3.gz'if a else 'tiny.gff3')
+                      file.write_bytes(one(template) if a else template)
+                      for n in [None,-1,0,1,2,3,1000]:
+                          for api in apis:
+                              ans=[read(v,api,file,n)for v in versions]
+                              assert same(*ans),(api,n,show(ans[0]),show(ans[1]))
+          print('MATCH 168 public comparisons including limits and CRLF')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+  resident:
+    if: github.repository == 'star-explosion/pyranges1'
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ['base', 'fast']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Measure peak resident memory in fresh processes and check exact output
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          python -m pip install -q -e . 'pandas==3.1.2'
+          if [ "${{ matrix.backend }}" = fast ]; then python -m pip install -q pyarrow; fi
+          git worktree add --detach ../baseline HEAD^^
+          git worktree add --detach ../memory HEAD^
+          grep -m1 'model name' /proc/cpuinfo
+          git log -3 --format='%H %s'
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          python -u - <<'PY'
+          from pathlib import Path
+          import gzip
+          source=Path('sgd.gff3.gz')
+          data=gzip.decompress(source.read_bytes())
+          Path('sgd.gff3').write_bytes(data)
+          marker=data.index(b'##FASTA')
+          assert data[marker-1:marker]==b'\n' and data[marker:].splitlines()[1].startswith(b'>')
+          records=[]
+          for l in data[:marker].splitlines():
+              if not l.strip() or l.startswith(b'#'): continue
+              fields=l.split(b'\t')
+              assert len(fields)==9, (len(records),len(fields))
+              records.append((fields[0].decode(),fields[2].decode(),int(fields[3])-1,int(fields[4])))
+          n=len(records)
+          assert n>1000 and 0<marker<len(data)
+          print('SOURCE gzip bytes, plain bytes, marker offset, features, FASTA headers',source.stat().st_size,len(data),marker,n,data[marker:].count(b'\n>'))
+          Path('reference.tsv').write_text(''.join('\t'.join(map(str,v))+'\n'for v in records))
+          Path('marker.txt').write_text(f'{marker} {n} {len(data)}')
+          PY
+          cat > seen.py <<'PY'
+          from pathlib import Path
+          import os,builtins,gzip,sys
+          sys.path.insert(0,str(Path.cwd()))
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          source=Path(sys.argv[1])
+          old=builtins.open
+          ogzip=gzip.open
+          class Observed:
+              def __init__(self,f):self.f=f; self.bytes=0;self.lines=0
+              def __enter__(self):calls.append(self);return self
+              def __exit__(self,*args):self.f.close()
+              def read(self,n):
+                  s=self.f.read(n)
+                  self.bytes+=len(s)
+                  return s
+              def __iter__(self):
+                  for line in self.f:
+                      self.lines+=1
+                      self.bytes+=len(line)
+                      yield line
+              def tell(self):return self.f.tell()
+          for suffix in ('','.gz'):
+              path=source/('sgd.gff3'+suffix)
+              mode=sys.argv[2]
+              for n in (1000,None):
+                  calls=[]
+                  readers.open=lambda *a,**kw:Observed(old(*a,**kw))
+                  gzip.open=lambda *a,**kw:Observed(ogzip(*a,**kw))
+                  val=readers._gff3_records_before_fasta(path,n) if mode=='bounded' else readers._gff3_records_before_fasta(path)
+                  gzip.open=ogzip
+                  del readers.open
+                  print('PASS_BYTES',path.name,n,mode,[v.bytes for v in calls],calls[-1].lines,val)
+                  early = mode=='bounded' and n==1000
+                  assert val==(1000 if early else 28347)
+                  assert len(calls)==(1 if early and not suffix else 2)
+                  assert (calls[-1].bytes<2000000)==early
+                  if early: assert calls[-1].bytes==275201
+                  else: assert calls[-1].bytes==8019362
+                  if suffix:assert calls[0].bytes==1<<24
+          PY
+          (cd ../baseline && python -u "$GITHUB_WORKSPACE/seen.py" "$GITHUB_WORKSPACE" original)
+          (cd ../memory && python -u "$GITHUB_WORKSPACE/seen.py" "$GITHUB_WORKSPACE" memory)
+          python -u seen.py "$GITHUB_WORKSPACE" bounded
+          cat > measure.py <<'PY'
+          import os,sys,time,platform,gc,importlib.util
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          import pandas as pd
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          which,path,mode,output=sys.argv[1:]
+          has_arrow=importlib.util.find_spec('pyarrow') is not None
+          assert has_arrow==(which=='fast'),(which,has_arrow)
+          if mode=='info':
+              print('ENV',which,platform.python_version(),pd.__version__,readers.__file__,has_arrow)
+              if has_arrow:
+                  import pyarrow
+                  print('ARROW',pyarrow.__version__)
+              sys.exit()
+          def peak():
+              return int(next(s for s in Path('/proc/self/status').read_text().splitlines()if s.startswith('VmHWM:')).split()[1])/1024
+          trace=[]
+          scan=readers._gff3_records_before_fasta
+          def counted(p,*a,**k):
+              trace.append(1)
+              return scan(p,*a,**k)
+          readers._gff3_records_before_fasta=counted
+          gc.collect()
+          pre=peak()
+          start=time.perf_counter_ns()
+          df=readers.read_gff3(path,nrows=None if mode=='full' else 1000)
+          ms=(time.perf_counter_ns()-start)*1e-6
+          rss=peak()
+          assert len(df)==(1000 if mode=='preview' else int(os.environ['RECORDS']))
+          assert len(trace)<=1
+          if not has_arrow or mode=='preview':assert len(trace)==1
+          print(len(df),len(trace),round(pre,3),round(rss,3),round(ms,3))
+          df.to_pickle(output)
+          PY
+          cat > check.py <<'PY'
+          from pathlib import Path
+          import pandas as pd,sys
+          from pandas.testing import assert_frame_equal
+          a,b=map(pd.read_pickle,sys.argv[1:])
+          assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          rows=[line.split('\t') for line in Path('reference.tsv').read_text().splitlines()]
+          for key,col in [('Chromosome',0),('Feature',1),('Start',2),('End',3)]:
+              series=a[key]
+              expected=[r[col] for r in rows[:len(a)]]
+              assert series.astype(str).tolist()==expected,(key,len(series))
+          PY
+          python -u - "${{ matrix.backend }}" <<'PY'
+          from pathlib import Path
+          import sys,os,gzip,subprocess as sp,statistics
+          here=Path.cwd().resolve()
+          roots=[here.parent/'baseline',here.parent/'memory',here]
+          assert not any(x.is_symlink()for x in roots)
+          inputs=here/'sgd.gff3.gz'
+          _,n,_=map(int,Path('marker.txt').read_text().split())
+          print('ROWS',n)
+          os.environ['RECORDS']=str(n)
+          outputs=[str(here/'base.pkl'),str(here/'memory.pkl'),str(here/'proposal.pkl')]
+          def cmd(mode,i):
+              return [sys.executable,str(here/'measure.py'),sys.argv[1],str(inputs),mode,outputs[i]]
+          for i,root in enumerate(roots):
+              sp.run(cmd('info',i),cwd=root,check=True)
+          plain=here/'sgd.gff3'
+          print('INPUT',inputs.stat().st_size,plain.stat().st_size)
+          import itertools
+          print('ORDER original, memory only, count limit')
+          for inputs in (inputs,plain):
+              for mode in ('preview','full'):
+                  groups=[[],[],[]]
+                  for r,order in enumerate([(0,1,2)]+list(itertools.permutations(range(3)))):
+                      for i in order:
+                          vals=list(map(float,sp.check_output(cmd(mode,i),cwd=roots[i],text=True).split()))
+                          assert len(vals)==5
+                          if r:groups[i].append(vals)
+                      for pick in [1,2]:sp.run([sys.executable,'check.py',outputs[0],outputs[pick]],check=True)
+                  assert len({tuple(r[:2])for group in groups for r in group})==1
+                  print('PATH',inputs.name,mode,int(groups[0][0][0]),int(groups[0][0][1]))
+                  for idx,what in [(3,'peak_MiB'),(4,'ms')]:
+                      a,b,c=([r[idx]for r in g]for g in groups)
+                      med=[round(statistics.median(v),3)for v in [a,b,c]]
+                      print('RESULT',inputs.name,mode,what,med,'wins vs old, memory',sum(x>z for x,z in zip(a,c)),sum(y>z for y,z in zip(b,c)))
+                      print('RAW',inputs.name,mode,what,a,b,c)
+          print('EQUAL 84 subprocess tables, with two comparisons per triple and independent coordinate checks')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+  crc:
+    if: github.repository == 'star-explosion/pyranges1'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { py: '3.12', pd: '2.3.3' }
+          - { py: '3.13', pd: '3.1.2' }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '${{ matrix.py }}'
+      - name: Check the exact revision and run the reader suite
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          python -m pip install -e . pytest pyarrow fsspec pyfaidx pybigtools pysam 'pandas==${{ matrix.pd }}'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare preview data and gzip exceptions on all three revisions
+        run: |
+          python -u - <<'PY'
+          import gzip, zlib, sys, types, subprocess, platform
+          from pathlib import Path
+          from collections import Counter
+          import pandas as pd
+          import numpy as np
+          from pyranges1 import readers as proposed
+          
+          def load(rev, expected):
+              sha=subprocess.check_output(['git','rev-parse',rev],text=True).strip()
+              assert sha == expected
+              src=subprocess.check_output(['git','show',sha+':pyranges1/readers.py'])
+              print('VERSION',sha)
+              if rev=='HEAD':
+                  assert Path(proposed.__file__).read_bytes()==src
+                  return proposed
+              mod=types.ModuleType('pyranges1.reader_'+sha)
+              mod.__package__='pyranges1'
+              sys.modules[mod.__name__]=mod
+              exec(compile(src,sha+'.py','exec'),mod.__dict__)
+              return mod
+          
+          modules=[load('HEAD^^','4b74e9fc8228cd8c69ee44bdd5e606d7a8182242'),load('HEAD^','0470b1559d14945e174eb567dfd50f4927799237'),load('HEAD','4d9bb65973faa6903fb3312a72001f1948c1856e')]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,zlib.ZLIB_RUNTIME_VERSION)
+          path=Path('compare.gff3.gz')
+          def outcome(mod,n):
+              try:
+                  return mod.read_gff3(path,nrows=n)
+              except (EOFError,OSError,zlib.error,TypeError,ValueError,IndexError,KeyError,StopIteration) as exc:
+                  return (type(exc).__name__,str(exc))
+          def pack(b):
+              return gzip.compress(b,compresslevel=1,mtime=0)
+          def flip(data,ix):
+              b=bytearray(data)
+              b[ix]^=1
+              return bytes(b)
+          totals=Counter()
+          details=Counter()
+          diff=[]
+          def compare(kind,case,body,n,valid=False):
+              path.write_bytes(body)
+              frames=[outcome(m,n)for m in modules]
+              a=frames[0]
+              sig=[r[0]if isinstance(r,tuple)else 'rows='+str(len(r))for r in frames]
+              totals[sig[0]]+=1
+              details[kind,sig[0]]+=1
+              if valid:
+                  assert sig[0]=='rows=1' and list(a['ID'])==['g1'] and int(a['Start'].iloc[0])==0 and int(a['End'].iloc[0])==40,(kind,case,sig)
+              if len(set(sig))!=1 or isinstance(a,tuple) and a!=frames[1] or isinstance(a,tuple) and a!=frames[2]:
+                  diff.append((kind,case,str(n),sig,[r if isinstance(r,tuple)else 'frame'for r in frames]))
+              elif not isinstance(a,tuple):
+                  for b in frames[1:]:
+                      pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          block=1<<18
+          limit=1<<24
+          first=b'##gff-version 3\nchr1\tdemo\tgene\t1\t40\t.\t+\t.\tID=g1\n'
+          intro=first+first.split(b'\n',1)[1].replace(b'g1',b'g2')
+          extra=pack(b'>chr1\n'+b'C'*16384+b'\n')
+          for ending in [b'\n',b'\r\n']:
+              marker=b'\n##FASTA'+ending
+              for split in (1,8191,8193):
+                  for delta in (-64,0,64):
+                      # The marker lies just before the final member's trailer.
+                      size=limit+delta
+                      body=intro+b'#'+b'c'*(size-len(intro)-1-len(marker))+marker
+                      assert len(body)==size
+                      first_part=pack(body[:split])
+                      rest=pack(body[split:])
+                      label=(ending,split,delta)
+                      for kind,stream in [('valid',first_part+rest+extra),('head_crc',flip(first_part,-8)+rest+extra),('marker_crc',first_part+flip(rest,-8)+extra),('marker_size',first_part+flip(rest,-4)+extra),('marker_truncated',first_part+rest[:-5]),('later_crc',first_part+rest+flip(extra,-8)),('later_size',first_part+rest+flip(extra,-4))]:
+                          compare(kind,label,stream,1,kind=='valid')
+              for offset in (-9,-8,-7,-1,0,1,2):
+                  raw=intro+b'#'+b'z'*(block+offset-len(intro)-2)+b'\n##FASTA'+ending+b'>chr1\nA\n'
+                  assert raw.index(b'##FASTA')==block+offset
+                  enc=pack(raw)
+                  compare('small_valid',(ending,offset),enc,1,True)
+                  compare('small_crc',(ending,offset),flip(enc,-8),1)
+                  compare('small_size',(ending,offset),flip(enc,-4),1)
+              for comment in (b'# plain\n',b'# see ##FASTA below\n'):
+                  enc=pack(intro+comment+marker+b'>chr1\nAC\n')
+                  for n in [None,0,1,2,3,-1,True,1.0,1.25,np.int64(1)]:
+                      compare('limits',(ending,comment,repr(n)),enc,n)
+          # Check late damage with and without a genuine directive before the read limit.
+          pad=pack(b'#'+b'x'*1048576+b'\n')
+          for kind,mark in [('comment',b'# example: ##FASTA text\n'),('exact',b'##FASTA\n'),('partial',b'##FASTA some text\n')]:
+              enc=pack(intro+mark)+pad*16+flip(pad,-8)
+              compare('distant_'+kind,'16 blocks then CRC',enc,1)
+          print('TOTAL',sum(totals.values()),totals)
+          for key,value in sorted(details.items()):print('RESULT',key,value)
+          print('DIFFERENCES',len(diff))
+          for row in diff[:6]: print('DIFF',row)
+          assert sum(totals.values())==211
+          assert details['head_crc','BadGzipFile']==18 and details['small_crc','BadGzipFile']==14
+          assert details['distant_comment','BadGzipFile']==1 and details['distant_exact','rows=1']==1
+          assert not diff
+          PY
+  preview:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch three pinned GFF3 annotations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s fly.gff3)" = 9023416
+      - name: Compare automatic detection and HTTP copies against direct file previews
+        run: |
+          set -euo pipefail
+          cat > preview.py <<'PY'
+          import gc, importlib.util, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          import pyranges1 as pr
+          import pyranges1.readers as readers
+          assert Path(readers.__file__).resolve() == Path('pyranges1/readers.py').resolve()
+          assert pr.read_gff is readers.read_gff and pr.read_gff3 is readers.read_gff3
+          assert readers._compiled_gff3_parser() is not None
+          assert importlib.util.find_spec('pyarrow') is None
+          mode, source, dest, tempdir = sys.argv[1:]
+          tempfile.tempdir = tempdir
+          read = pr.read_gff if mode == 'auto' else pr.read_gff3
+          gc.collect()
+          start=time.perf_counter_ns()
+          result = read(source, nrows=1000)
+          elapsed=(time.perf_counter_ns()-start)/1e6
+          rss=int(next(l for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')).split()[1])/1024
+          assert len(result) == 1000
+          assert not list(Path(tempdir).iterdir()), 'temporary download remained after URL read'
+          print(elapsed,rss)
+          result.to_pickle(dest)
+          PY
+          python -u - <<'PY'
+          import gzip, sys, subprocess, threading
+          from http.server import BaseHTTPRequestHandler, HTTPServer
+          from pathlib import Path
+          from statistics import median
+          from urllib.parse import urlsplit
+          import pandas as pd
+          here=Path.cwd()
+          copies=here/'copies'
+          copies.mkdir()
+          roots=(here.parent/'baseline', here)
+          paths=('sgd.gff3.gz','tair.gff3.gz','fly.gff3')
+          data={'/'+name:Path(name).read_bytes() for name in paths}
+          sent=[]
+          class Data(BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_GET(self):
+                  key=urlsplit(self.path).path
+                  payload=data[key]
+                  self.send_response(200)
+                  self.send_header('Content-Type','application/octet-stream')
+                  self.send_header('Content-Length',str(len(payload)))
+                  self.end_headers()
+                  self.wfile.write(payload)
+                  sent.append((key,len(payload)))
+          server=HTTPServer(('127.0.0.1',0),Data)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
+          tables=0
+          for name in paths:
+              payload=data['/'+name]
+              raw=gzip.decompress(payload) if name.endswith('.gz') else payload
+              offset=raw.find(b'##FASTA')
+              print('INPUT',name,len(payload),len(raw),'marker',offset)
+              expected=[]
+              for row in raw.split(b'\n'):
+                  if row.startswith(b'##FASTA'): break
+                  if not row.strip() or row.startswith(b'#'): continue
+                  col=row.split(b'\t')
+                  expected.append((col[0].decode(),col[2].decode(),int(col[3])-1,int(col[4])))
+                  if len(expected)==1000: break
+              assert len(expected)==1000
+              baseline=None
+              url=f'http://127.0.0.1:{server.server_port}/{name}?preview=1'
+              for mode in ('direct','auto','http'):
+                  source=url if mode=='http' else str(here/name)
+                  results=[[],[]]
+                  for i in range(-1,10):
+                      for v in ((0,1) if i%2==0 else (1,0)):
+                          dest=here/'frame.pkl'
+                          count=len(sent)
+                          cmd=[sys.executable,str(here/'preview.py'),mode,source,str(dest),str(copies)]
+                          measurement=list(map(float,subprocess.check_output(cmd,cwd=roots[v],text=True).split()))
+                          assert len(measurement)==2 and min(measurement)>0
+                          assert sent[count:]==([('/'+name,len(payload))] if mode=='http' else [])
+                          frame=pd.read_pickle(dest)
+                          if baseline is None: baseline=frame
+                          pd.testing.assert_frame_equal(frame,baseline,check_exact=True,check_categorical=True)
+                          cols=['Chromosome','Feature','Start','End']
+                          assert list(frame[cols].itertuples(index=False,name=None))==expected
+                          tables+=1
+                          if i>=0: results[v].append(measurement)
+                  for index,metric in enumerate(['ms','peak_MiB']):
+                      a,b=([r[index]for r in group] for group in results)
+                      print('RAW',name,mode,metric,a,b)
+                      print('RESULT',name,mode,metric,round(median(a),3),round(median(b),3),'paired %',round(median(100*(1-y/x)for x,y in zip(a,b)),3),'wins',sum(y<x for x,y in zip(a,b)))
+              print('HTTP',name,'requests',sum(k=='/'+name for k,_ in sent),'bytes per GET',len(payload))
+          server.shutdown()
+          server.server_close()
+          assert tables==198 and len(sent)==66
+          print('EQUAL',tables,'tables, independently verified four columns,',len(sent),'complete downloads, no temporary copies retained')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+          git -C ../baseline diff --exit-code HEAD -- pyranges1 tests
+
+  trace:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch three pinned GFF3 annotations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s fly.gff3)" = 9023416
+
+      - name: Count successful reads of each input and compare every preview
+        run: |
+          set -euo pipefail
+          if ! command -v strace >/dev/null; then
+            mkdir -p .trace-deps/lists/partial
+            apt-get -o Dir::State::Lists="$PWD/.trace-deps/lists" -o APT::Update::Post-Invoke::= -q update
+            apt-get -o Dir::State::Lists="$PWD/.trace-deps/lists" download strace
+            dpkg-deb -x strace_*.deb .trace-deps
+            export PATH="$PWD/.trace-deps/usr/bin:$PATH"
+          fi
+          strace -V
+          python -u - <<'PY'
+          import gzip
+          import importlib.util
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import subprocess as sp
+          import sys
+          import pandas as pd
+          from pandas.testing import assert_frame_equal
+
+          assert pd.__version__ == '3.1.2' and importlib.util.find_spec('pyarrow') is None
+          print("ENV",platform.platform(),sys.version,pd.__version__)
+          root=Path.cwd()
+          old=root.parent/'baseline'
+          samples=root/'samples'
+          samples.mkdir()
+          for key in ['sgd','tair']:
+              gz=samples/(key+'.gff3.gz')
+              shutil.copyfile(root/gz.name,gz)
+              with gzip.open(gz,'rb') as g, gz.with_suffix('').open('wb') as f:
+                  shutil.copyfileobj(g,f)
+          shutil.copyfile(root/'fly.gff3',samples/'fly.gff3')
+          # Build three valid GFF3 files, each an exact prefix of the next.
+          big=samples/'s1000000.gff3'
+          with big.open('wb') as f:
+              f.write(b'##gff-version 3\n')
+              for i in range(1000000):
+                  f.write(f"chr1\tsynthetic\tgene\t{i*10+1}\t{i*10+9}\t.\t+\t.\tID=g{i}\n".encode())
+                  if i+1 in (1000,10000,100000):
+                      f.flush()
+                      if i==999:
+                          prefix=big.read_bytes()
+                      else:
+                          shutil.copyfile(big,samples/f's{i+1}.gff3')
+          # Include a wide first row, and a file shorter than the preview with a long FASTA tail.
+          with (samples/'wide.gff3').open('wb') as f:
+              f.write(prefix.replace(b'ID=g0\n',b'ID=g0;Note='+b'x'*400000+b'\n'))
+              with (samples/'s100000.gff3').open('rb') as s:
+                  assert s.read(len(prefix))==prefix
+                  shutil.copyfileobj(s,f)
+          with (samples/'stop.gff3').open('wb') as f:
+              f.write(b''.join(prefix.splitlines(keepends=True)[:8]))
+              f.write(b'##FASTA\n>chr1\n'+(b'ATCG'*20+b'\n')*60000)
+          print('SYNTHETIC_PREFIX',len(prefix))
+          paths=sorted(samples.glob('*.gff3*'))
+          assert len(paths)==10
+          for path in paths:
+              with path.open('rb') as f:
+                  if path.name.startswith('s1'):
+                      assert f.read(len(prefix))==prefix
+              print('INPUT',path.name,path.stat().st_size)
+          driver="""
+          from pathlib import Path
+          import sys
+          import pandas as pd
+          import pyranges1 as pr
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          api,folder,out=sys.argv[1:]
+          fn=getattr(pr,api)
+          assert fn is getattr(readers,api)
+          for file in sorted(Path(folder).glob('*.gff3*')):
+              x=fn(str(file),nrows=1000)
+              assert isinstance(x, pr.PyRanges)
+              assert len(x)==(7 if file.name=='stop.gff3' else 1000)
+              if file.name.startswith('s1') or file.name in ('stop.gff3','wide.gff3'):
+                  assert x.Start.tolist()==[i*10 for i in range(len(x))]
+                  assert x.End.tolist()==[i*10+9 for i in range(len(x))]
+              pd.DataFrame(x).to_pickle(Path(out)/file.name)
+          """
+          def trace(cmd,where,log,files):
+              # Follow this invocation and count only returned bytes for our named inputs.
+              flags=['strace','-f','-qq','-yy','-s','0','-o',str(log),'-e','trace=open,openat,openat2,read,readv,pread64,preadv,preadv2,close,mmap,sendfile,copy_file_range,splice,io_uring_enter']
+              for file in files:
+                  flags.extend(['-P',str(file)])
+              sp.run(flags+cmd,check=True,cwd=where)
+              sessions={file.name:[]for file in files}
+              active={}
+              for row in log.read_text().splitlines():
+                  if not row.strip() or '--- SIG' in row:continue
+                  m=re.match(r'^\s*(\d+)\s+(\w+)\(.*\)\s+=\s+(\d+)(?:<.*>)?$',row)
+                  assert m, row[:220]
+                  pid,op,val=m.groups()
+                  hits=[p.name for p in files if '<'+str(p)+'>' in row]
+                  assert len(hits)==1, row[:220]
+                  name=hits[0]
+                  if op in ('open','openat','openat2'):
+                      assert 'O_RDONLY' in row and val not in active, row[:220]
+                      active[val]=(name,[0,0])
+                      sessions[name].append(active[val][1])
+                  else:
+                      assert op in ('read','close'),row[:220]
+                      fd=re.search(r'\((\d+)<',row)[1]
+                      assert active[fd][0]==name
+                      if op=='close':
+                          assert val=='0'
+                          del active[fd]
+                      else:
+                          active[fd][1][0]+=int(val)
+                          active[fd][1][1]+=1
+              assert not active and all(v and sum(n for n,_ in v)>0 for v in sessions.values())
+              return sessions
+
+          cal=[samples/'fly.gff3']
+          seen=trace([sys.executable,'-c',"import sys; open(sys.argv[1],'rb').read()",str(cal[0])],root,root/'control.strace',cal)
+          print('CONTROL',seen)
+          assert sum(n for n,_ in seen['fly.gff3'])==cal[0].stat().st_size
+          frames={}
+          totals={}
+          for api in ('read_gff3','read_gff'):
+              for label,where in [('upstream',old),('candidate',root)]:
+                  dest=root/(label+'_'+api)
+                  dest.mkdir()
+                  hits=trace([sys.executable,'-c',driver,api,str(samples),str(dest)],where,root/(dest.name+'.strace'),paths)
+                  print('TRACED',api,label)
+                  for path in paths:
+                      name=path.name
+                      frame=pd.read_pickle(dest/name)
+                      if name not in frames:frames[name]=frame
+                      assert_frame_equal(frame,frames[name],check_exact=True,check_index_type=True,check_column_type=True)
+                      sessions=hits[name]
+                      amount=sum(n for n,_ in sessions)
+                      totals[api,label,name]=amount
+                      print('READ',api,label,name,amount,[n for n,_ in sessions],sum(n for _,n in sessions),len(frame))
+          for a,b in [('sgd.gff3','sgd.gff3.gz'),('tair.gff3','tair.gff3.gz'),('s10000.gff3','s100000.gff3'),('s10000.gff3','s1000000.gff3')]:
+              assert_frame_equal(frames[a],frames[b],check_exact=True,check_index_type=True,check_column_type=True)
+          for api in ('read_gff3','read_gff'):
+              for path in paths:
+                  x,y=[totals[api,l,path.name]for l in ('upstream','candidate')]
+                  print('VOLUME',api,path.name,path.stat().st_size,x,y,round((1-y/x)*100,3))
+              for label in ('upstream','candidate'):
+                  x=[totals[api,label,f's{n}.gff3']for n in (10000,100000,1000000)]
+                  print('SCALE',api,label,x)
+          print('MATCH',len(paths)*4,'tables plus four pairwise input equivalence checks')
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+          git -C ../baseline diff --exit-code HEAD -- pyranges1 tests
+
+
+  blocks:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch three pinned GFF3 annotations
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/theboocock/yeastannot/f39389476cdb51b60effe7d3a2f3b65df4583d13/inst/extdata/saccharomyces_cerevisiae_R64-5-1_20240529.gff.gz' -o sgd.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/daler/gffutils/6b84330f472dd2b4c69e36f319da7ade95bd5961/gffutils/test/data/dmel-all-no-analysis-r5.49_50k_lines.gff' -o fly.gff3
+          test "$(stat -c %s sgd.gff3.gz)" = 5178522
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          test "$(stat -c %s fly.gff3)" = 9023416
+          python -m pip install -q pysam
+          git fetch --no-tags --depth=1 https://github.com/star-explosion/pyranges1.git refs/heads/perf/gff3-prefix-preview
+          test "$(git rev-parse FETCH_HEAD)" = 2384b5e7975d3287236d471f36794288276c83e0
+          git worktree add --detach ../previous FETCH_HEAD
+      - name: Compare GFF3 counts, previews, and BGZF records across three revisions
+        run: |
+          python -u - <<'PY'
+          import builtins, gc, gzip, itertools, random, statistics, subprocess as sp, sys, time, types
+          from pathlib import Path
+          import numpy as np, pandas as pd
+          from pyranges1 import readers as new
+          def source(rev):
+              src=sp.check_output(['git','show',rev+':pyranges1/readers.py'])
+              if rev=='HEAD':
+                  assert Path(new.__file__).read_bytes()==src
+                  return new
+              m=types.ModuleType('pyranges1.sample_'+rev.replace('^','p'))
+              m.__file__=new.__file__
+              m.__package__='pyranges1'
+              sys.modules[m.__name__]=m
+              exec(compile(src,m.__file__,'exec'),m.__dict__)
+              return m
+          mods=[source(rev) for rev in ('4b74e9fc8228cd8c69ee44bdd5e606d7a8182242','2384b5e7975d3287236d471f36794288276c83e0','HEAD')]
+          print('ENV',sys.version,pd.__version__,np.__version__)
+          print('ORDER upstream, earlier draft, candidate')
+          def equal(a,b):
+              assert type(a)==type(b)
+              pd.testing.assert_frame_equal(pd.DataFrame(a),pd.DataFrame(b),check_exact=True,check_index_type=True,check_column_type=True)
+          line=b'chr1\tsrc\tgene\t1\t10\t.\t+\t.\tID=g1'
+          path=Path('edge.gff3')
+          count=0
+          for sep,pad,end in itertools.product([b'\n',b'\r\n'],[11,262143,300000],[b'',b'##FASTA\n>chr1\nACGT\n']):
+              path.write_bytes(sep.join([b'##gff-version 3',b'#'+b'z'*pad,b'',line,b'# x ##FASTA',b' ',line[:-1]+b'2',end]))
+              for limit in [None,0,1,2,3,-1,1.0,np.int64(1),1000000]:
+                  vals=[]
+                  for m in mods:
+                      try:
+                          vals.append(m.read_gff3(path,nrows=limit))
+                      except (TypeError,ValueError,OverflowError,IndexError) as e:
+                          vals.append((type(e),str(e)))
+                  if isinstance(vals[0],tuple):
+                      assert vals[1]==vals[2]==vals[0]
+                  else:
+                      equal(vals[0],vals[1])
+                      equal(vals[0],vals[2])
+                  count+=1
+          print('BOUNDARY',count,'same results or errors across three revisions')
+          orders=list(itertools.permutations(range(3)))
+          random.Random(4321).shuffle(orders)
+          total=0
+          for stem in ['sgd','tair','fly']:
+              path=Path(stem+'.gff3')
+              if stem!='fly':
+                  path.write_bytes(gzip.decompress(Path(str(path)+'.gz').read_bytes()))
+              assert (b'##FASTA' in path.read_bytes())==(stem=='sgd')
+              print('INPUT',path,path.stat().st_size)
+              limits=[1,1000]+([20000,1000000,None] if stem=='fly' else [1000000] if stem=='sgd' else [])
+              for limit in limits:
+                  if limit and limit<=1000:
+                      expected=0
+                      with path.open('rb') as f:
+                          for row in f:
+                              assert not row.startswith(b'##FASTA')
+                              if row.strip() and not row.startswith(b'#'):
+                                  expected+=1
+                              if expected==limit: break
+                          offset=f.tell()
+                      calls=[]
+                      def track(*a,**kw):
+                          handle=builtins.open(*a,**kw)
+                          calls.append(handle)
+                          return handle
+                      new.open=track
+                      try:
+                          assert new._gff3_records_before_fasta(path,limit)==limit
+                      finally:
+                          del new.open
+                      assert len(calls)==1 and calls[0].closed
+                      consumed=[]
+                      original=new._count_gff3_records
+                      def observed(lines,cap):
+                          value=original(lines,cap)
+                          consumed.append(lines.tell())
+                          return value
+                      new._count_gff3_records=observed
+                      try:
+                          assert new._gff3_records_before_fasta(path,limit)==limit
+                      finally:
+                          new._count_gff3_records=original
+                      assert consumed==[offset]
+                      print('READ',stem,limit,offset,'logical bytes')
+                  samples=[[],[],[]]
+                  for batch,order in enumerate([(0,1,2)]+orders):
+                      tabs=[None]*3
+                      for idx in order:
+                          gc.collect()
+                          t=time.perf_counter_ns()
+                          tabs[idx]=mods[idx].read_gff3(path,nrows=limit)
+                          elapsed=(time.perf_counter_ns()-t)/1e6
+                          if batch: samples[idx].append(elapsed)
+                      equal(tabs[0],tabs[1])
+                      equal(tabs[0],tabs[2])
+                      total+=3
+                      rows=len(tabs[0])
+                      del tabs
+                  assert rows>0 and (not limit or rows<=limit)
+                  for batch in samples:print('RAW',stem,limit,[round(t,5) for t in batch])
+                  med=[round(statistics.median(batch),3) for batch in samples]
+                  wins=[sum(b<a for a,b in zip(batch,samples[2])) for batch in samples[:2]]
+                  print('TIMING',stem,limit,'rows',rows,'median_ms',med,'wins',wins)
+          print('EQUAL',total,'plain file tables')
+
+          from collections import Counter
+          import pysam
+          print("BGZF pysam",pysam.__version__)
+          for n in [None,0,1,2,3,4,1000000]:
+              for item in [b"",b"#",b"##FASTA",b" ##FASTA",b"##FASTAxx",b" #x",b" \t\n\r\v\f"]+[bytes([i]) for i in range(256)]:
+                  stream=[item,b"## header\n",line+b"\n",b"\n",b"##FASTA\n",b">seq\n"]
+                  one,two=iter(stream),iter(stream)
+                  assert mods[1]._count_gff3_records(one,n)==mods[2]._count_gff3_records(two,n) and list(one)==list(two)
+          print("SAME count and unconsumed lines on",263*7,"input/limit pairs")
+          for stem,limit in [('sgd',1000),('sgd',1000000),('tair',1000),('fly',20000),('fly',1000000)]:
+              items=Path(stem+'.gff3').read_bytes().splitlines(keepends=True)
+              functions=[m._count_gff3_records for m in mods[1:]]
+              assert functions[0](items,limit)==functions[1](items,limit)
+              times=[[],[]]
+              repeats=50 if limit==1000 else 2
+              for pair in [(0,1),(1,0)]*6:
+                  for idx in pair:
+                      before=time.perf_counter_ns()
+                      for _ in range(repeats): functions[idx](items,limit)
+                      times[idx].append((time.perf_counter_ns()-before)/(1e6*repeats))
+              print('COUNT median_ms prior/candidate',stem,limit,[round(statistics.median(x),4)for x in times],sum(y<x for x,y in zip(*times)),'of 12')
+              del items
+          def pack(data):
+              with pysam.BGZFile('one.block.gz','wb') as fp:
+                  fp.write(data)
+              return Path('one.block.gz').read_bytes()
+          eof=pack(b'')
+          assert len(eof)==28
+          def members(z):
+              i=0
+              while i<len(z):
+                  assert z[i:i+4]==b'\x1f\x8b\x08\x04' and z[i+12:i+16]==b'BC\x02\x00'
+                  size=int.from_bytes(z[i+16:i+18],'little')+1
+                  assert 28<=size<=65536
+                  yield int.from_bytes(z[i+size-4:i+size],'little')
+                  i+=size
+              assert i==len(z)
+          bz=Path('edge.gff3.gz')
+          cases=Counter()
+          def compare(limits,err=None):
+              for limit in limits:
+                  outputs=[]
+                  for m in mods:
+                      try:
+                          outputs.append(m.read_gff3(bz,nrows=limit))
+                      except (EOFError,gzip.BadGzipFile,ValueError) as exc:
+                          outputs.append((type(exc),str(exc)))
+                  if err:
+                      assert outputs[0]==outputs[1]==outputs[2] and outputs[0][0]==err,(limit,outputs)
+                      cases[err.__name__]+=1
+              elif limit==0:
+                  assert outputs[0]==outputs[1]==outputs[2]==(ValueError,'No objects to concatenate'),outputs
+                  cases['zero_ValueError']+=1
+                  else:
+                      equal(outputs[0],outputs[1])
+                      equal(outputs[0],outputs[2])
+                      cases['same']+=1
+          for sep,cut in itertools.product([b'\n',b'\r\n'],range(1,7)):
+              start=sep.join([b'##gff-version 3',line,line[:-1]+b'2',b''])
+              marker=b'##FASTA'
+              left=start+marker[:cut]
+              right=marker[cut:]+sep+b'>chr1'+sep+b'ACGT'+sep
+              plain=left+right
+              a,b=pack(left),pack(right)
+              assert a.endswith(eof) and b.endswith(eof)
+              data=a[:-28]+b
+              assert list(members(data))==[len(left),len(right),0] and gzip.decompress(data)==plain
+              bz.write_bytes(data)
+              compare([None,0,1,2,3,1000000])
+              bad=bytearray(data)
+              bad[-36]^=1
+              bz.write_bytes(bad)
+              compare([None,1,3],gzip.BadGzipFile)
+              bz.write_bytes(data[:-32])
+              compare([None,1,3],EOFError)
+          print('SPLIT BGZF',dict(cases))
+          assert cases=={'same':60,'zero_ValueError':12,'BadGzipFile':36,'EOFError':36}
+          bz=Path('sgd.bgzf.gff3.gz')
+          plain=Path('sgd.gff3').read_bytes()
+          pysam.tabix_compress('sgd.gff3',str(bz))
+          z=bz.read_bytes()
+          sizes=list(members(z))
+          assert len(sizes)>100 and sizes[-1]==0 and sum(sizes)==len(plain) and gzip.decompress(z)==plain
+          print('BGZF SGD',len(z),len(plain),len(sizes)-1,'payload blocks')
+          del plain,z
+          compare([1,1000,1000000,None])
+          for lim in [1,1000,1000000,None]:
+              equal(mods[0].read_gff3('sgd.gff3',nrows=lim),new.read_gff3(bz,nrows=lim))
+          print('SGD 4 BGZF limits match three versions and uncompressed upstream')
+          worker="""
+          import pathlib,sys,subprocess as sp,time
+          from pyranges1 import readers
+          assert pathlib.Path(readers.__file__).resolve()==pathlib.Path('pyranges1/readers.py').resolve()
+          assert sp.check_output(['git','rev-parse','HEAD'],text=True).strip()==sys.argv[2]
+          n=int(sys.argv[3]) or None
+          t=time.perf_counter_ns()
+          df=readers.read_gff3(sys.argv[1],nrows=n)
+          elapsed=(time.perf_counter_ns()-t)*1e-6
+          assert len(df)==(1000 if n else 28347)
+          resident=int(next(x.split()[1]for x in pathlib.Path('/proc/self/status').read_text().splitlines() if x.startswith('VmHWM:')))
+          print(elapsed,resident/1024)
+          """
+          revs=[sp.check_output(['git','rev-parse',rev],text=True).strip()for rev in ['HEAD^^','FETCH_HEAD','HEAD']]
+          print('SGD BGZF ORDER upstream prior candidate',revs)
+          for limit in [1000,0]:
+              times=[[],[],[]]
+              peaks=[[],[],[]]
+              for sample,order in enumerate([(0,1,2)]+orders):
+                  for i in order:
+                      t,r=map(float,sp.check_output([sys.executable,'-c',worker,str(bz.resolve()),revs[i],str(limit)],text=True,cwd=['../baseline','../previous','.'][i]).splitlines()[-1].split())
+                      if sample:
+                          times[i].append(t)
+                          peaks[i].append(r)
+              print('BGZF',limit or 'full','ms',[[round(t,2) for t in x]for x in times],'MiB',[[round(t,2)for t in x]for x in peaks])
+              print('BGZF SGD medians',limit or 'full','ms',[round(statistics.median(x),3)for x in times],'peak MiB',[round(statistics.median(x),3)for x in peaks])
+
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
