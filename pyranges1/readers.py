@@ -975,7 +975,7 @@ def read_gff3(
     else:
         # Records end where a ##FASTA section begins; its sequence lines are not
         # features. (They also send the pyarrow path here.)
-        fasta_at = _gff3_records_before_fasta(path)
+        fasta_at = _gff3_records_before_fasta(path, nrows)
         if fasta_at is not None:
             nrows = fasta_at if nrows is None else min(nrows, fasta_at)
         df_iter = pd.read_csv(
@@ -1011,11 +1011,12 @@ def read_gff3(
     return ensure_pyranges(df)
 
 
-def _gff3_records_before_fasta(path: Path) -> int | None:
+def _gff3_records_before_fasta(path: Path, nrows: int | None = None) -> int | None:
     """Count the records before a ``##FASTA`` line; None when there is none.
 
     Most GFF3 files have no FASTA section, and a byte search says so without
-    parsing lines; only a file that has one is read line by line.
+    parsing lines; only a file that has one is read line by line. For a
+    preview, counting can stop at the requested number of records.
     """
     import gzip
 
@@ -1027,10 +1028,15 @@ def _gff3_records_before_fasta(path: Path) -> int | None:
         # Search in small buffers, including directives spanning two reads.
         # Keep the 16 MiB gzip read-ahead so the same CRC errors are reported.
         found = False
+        limit = None
         while chunk := fh.read(1 << 18):
             if not found:
                 found = b"##FASTA" in chunk or b"##FASTA" in tail + chunk[:6]
                 tail = chunk[-6:]
+                # A match inside a comment may still require reading to EOF.
+                # Only cap the count if a complete directive has already been read.
+                if found and nrows is not None and (b"\n##FASTA\n" in chunk or b"\n##FASTA\r\n" in chunk):
+                    limit = nrows
             if found and (not compressed or fh.tell() % (1 << 24) == 0):
                 break
         if not found:
@@ -1042,6 +1048,8 @@ def _gff3_records_before_fasta(path: Path) -> int | None:
                 return records
             if line.strip() and not line.startswith(b"#"):
                 records += 1
+                if records == limit:
+                    return records
     return None
 
 
