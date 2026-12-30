@@ -1,0 +1,131 @@
+name: Compare read_gff3 previews at gzip member checksums, sizes and row limits
+on:
+  push:
+    branches: ['verify/gff3-member-crc-40c6162']
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { py: '3.12', pd: '2.3.3' }
+          - { py: '3.13', pd: '3.1.2' }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 40c61622f63ec4a32927e4af9e6bd07d14dd1c54
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '${{ matrix.py }}'
+      - name: Check the exact revision and run the reader suite
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 40c61622f63ec4a32927e4af9e6bd07d14dd1c54
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          python -m pip install -e . pytest pyarrow fsspec pyfaidx pybigtools pysam 'pandas==${{ matrix.pd }}'
+          python -m pytest tests/unit/test_readers.py -q --tb=short
+      - name: Compare preview data and gzip exceptions on all three revisions
+        run: |
+          python -u - <<'PY'
+          import gzip, zlib, sys, types, subprocess, platform
+          from pathlib import Path
+          from collections import Counter
+          import pandas as pd
+          import numpy as np
+          from pyranges1 import readers as proposed
+          
+          def load(rev, expected):
+              sha=subprocess.check_output(['git','rev-parse',rev],text=True).strip()
+              assert sha == expected
+              src=subprocess.check_output(['git','show',sha+':pyranges1/readers.py'])
+              print('VERSION',sha)
+              if rev=='HEAD':
+                  assert Path(proposed.__file__).read_bytes()==src
+                  return proposed
+              mod=types.ModuleType('pyranges1.reader_'+sha)
+              mod.__package__='pyranges1'
+              sys.modules[mod.__name__]=mod
+              exec(compile(src,sha+'.py','exec'),mod.__dict__)
+              return mod
+          
+          modules=[load('HEAD^^','4b74e9fc8228cd8c69ee44bdd5e606d7a8182242'),load('HEAD^','0470b1559d14945e174eb567dfd50f4927799237'),load('HEAD','40c61622f63ec4a32927e4af9e6bd07d14dd1c54')]
+          print('ENV',platform.python_version(),pd.__version__,np.__version__,zlib.ZLIB_RUNTIME_VERSION)
+          path=Path('compare.gff3.gz')
+          def outcome(mod,n):
+              try:
+                  return mod.read_gff3(path,nrows=n)
+              except (EOFError,OSError,zlib.error,TypeError,ValueError,IndexError,KeyError,StopIteration) as exc:
+                  return (type(exc).__name__,str(exc))
+          def pack(b):
+              return gzip.compress(b,compresslevel=1,mtime=0)
+          def flip(data,ix):
+              b=bytearray(data)
+              b[ix]^=1
+              return bytes(b)
+          totals=Counter()
+          details=Counter()
+          diff=[]
+          def compare(kind,case,body,n,valid=False):
+              path.write_bytes(body)
+              frames=[outcome(m,n)for m in modules]
+              a=frames[0]
+              sig=[r[0]if isinstance(r,tuple)else 'rows='+str(len(r))for r in frames]
+              totals[sig[0]]+=1
+              details[kind,sig[0]]+=1
+              if valid:
+                  assert sig[0]=='rows=1' and list(a['ID'])==['g1'] and int(a['Start'].iloc[0])==0 and int(a['End'].iloc[0])==40,(kind,case,sig)
+              if len(set(sig))!=1 or isinstance(a,tuple) and a!=frames[1] or isinstance(a,tuple) and a!=frames[2]:
+                  diff.append((kind,case,str(n),sig,[r if isinstance(r,tuple)else 'frame'for r in frames]))
+              elif not isinstance(a,tuple):
+                  for b in frames[1:]:
+                      pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+          block=1<<18
+          limit=1<<24
+          first=b'##gff-version 3\nchr1\tdemo\tgene\t1\t40\t.\t+\t.\tID=g1\n'
+          intro=first+first.split(b'\n',1)[1].replace(b'g1',b'g2')
+          extra=pack(b'>chr1\n'+b'C'*16384+b'\n')
+          for ending in [b'\n',b'\r\n']:
+              marker=b'\n##FASTA'+ending
+              for split in (1,8191,8193):
+                  for delta in (-64,0,64):
+                      # The marker lies just before the final member's trailer.
+                      size=limit+delta
+                      body=intro+b'#'+b'c'*(size-len(intro)-1-len(marker))+marker
+                      assert len(body)==size
+                      first_part=pack(body[:split])
+                      rest=pack(body[split:])
+                      label=(ending,split,delta)
+                      for kind,stream in [('valid',first_part+rest+extra),('head_crc',flip(first_part,-8)+rest+extra),('marker_crc',first_part+flip(rest,-8)+extra),('marker_size',first_part+flip(rest,-4)+extra),('marker_truncated',first_part+rest[:-5]),('later_crc',first_part+rest+flip(extra,-8)),('later_size',first_part+rest+flip(extra,-4))]:
+                          compare(kind,label,stream,1,kind=='valid')
+              for offset in (-9,-8,-7,-1,0,1,2):
+                  raw=intro+b'#'+b'z'*(block+offset-len(intro)-2)+b'\n##FASTA'+ending+b'>chr1\nA\n'
+                  assert raw.index(b'##FASTA')==block+offset
+                  enc=pack(raw)
+                  compare('small_valid',(ending,offset),enc,1,True)
+                  compare('small_crc',(ending,offset),flip(enc,-8),1)
+                  compare('small_size',(ending,offset),flip(enc,-4),1)
+              for comment in (b'# plain\n',b'# see ##FASTA below\n'):
+                  enc=pack(intro+comment+marker+b'>chr1\nAC\n')
+                  for n in [None,0,1,2,3,-1,True,1.0,1.25,np.int64(1)]:
+                      compare('limits',(ending,comment,repr(n)),enc,n)
+          # Check late damage with and without a genuine directive before the read limit.
+          pad=pack(b'#'+b'x'*1048576+b'\n')
+          for kind,mark in [('comment',b'# example: ##FASTA text\n'),('exact',b'##FASTA\n'),('partial',b'##FASTA some text\n')]:
+              enc=pack(intro+mark)+pad*16+flip(pad,-8)
+              compare('distant_'+kind,'16 blocks then CRC',enc,1)
+          print('TOTAL',sum(totals.values()),totals)
+          for key,value in sorted(details.items()):print('RESULT',key,value)
+          print('DIFFERENCES',len(diff))
+          for row in diff[:6]: print('DIFF',row)
+          assert sum(totals.values())==211
+          assert details['head_crc','BadGzipFile']==18 and details['small_crc','BadGzipFile']==14
+          assert details['distant_comment','BadGzipFile']==1 and details['distant_exact','rows=1']==1
+          assert not diff
+          PY
