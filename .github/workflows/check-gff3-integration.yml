@@ -1,0 +1,201 @@
+name: Test GFF3 on macOS and check integration of five pending changes on Linux
+on:
+  push:
+    branches: ['verify/gff3-integration-4d9bb65']
+permissions:
+  contents: read
+jobs:
+  check:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        py: ['3.12','3.13']
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.py }}
+      - name: Install tox and build the two upstream backend wheels
+        run: |
+          set -euo pipefail
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^^)" = "4b74e9fc8228cd8c69ee44bdd5e606d7a8182242"
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          git diff --check HEAD^^ HEAD
+          uname -m
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/backend-wheels" \
+            "git+https://github.com/pyranges/ruranges_py.git@f56d1520e52f34cd68da8908aa6208ab64956f81" \
+            "git+https://github.com/pyranges/gtfreader.git@9a5b3d8eb7b30743aea02fc7211586290171d68c"
+          echo "PIP_FIND_LINKS=$RUNNER_TEMP/backend-wheels" >> "$GITHUB_ENV"
+          python -m pip install 'tox-gh>=1.2'
+      - name: Apply pinned source and tests on the runner and reconcile both release notes
+        if: runner.os == 'Linux'
+        run: |
+          python -u - <<'PY'
+          import os, subprocess, tempfile
+          from pathlib import Path
+
+          base = '4b74e9fc8228cd8c69ee44bdd5e606d7a8182242'
+          head = '4d9bb65973faa6903fb3312a72001f1948c1856e'
+          heads = {
+              227: '2deb23f50a0675fddd1a94c66845e5b99cec5779',
+              228: '859c571333dbde65d0866f4aeda25566b5964671',
+              229: 'b931daba6c8480ecadd3c2fb00a5ee15af55e682',
+              230: 'e1780d9452517294aa77dfa9be8c308040872349',
+              231: 'f99d91a50fd49699d767eb03d5b1d24b3697f74e',
+          }
+          docs = ['CHANGELOG.txt', 'README.md']
+          expected = {
+              227: ['pyranges1/ext/orfs.py', 'tests/unit/test_extend_orfs.py', *docs],
+              228: ['pyranges1/core/pyranges_main.py', 'pyranges1/methods/resize.py', 'tests/unit/test_resize_and_promoters.py', 'tests/unit/test_resize_ranges.py'],
+              229: ['pyranges1/core/out.py', 'tests/unit/test_write_bed_gtf.py'],
+              230: ['pyranges1/core/out.py', 'tests/unit/test_writers.py'],
+              231: ['pyranges1/ext/seqs.py', 'tests/unit/seqs/test_translate_cache.py', *docs],
+              0: ['pyranges1/readers.py', 'tests/unit/test_readers.py', *docs],
+          }
+          with tempfile.TemporaryDirectory() as tmp:
+              env=dict(os.environ, GIT_INDEX_FILE=tmp+'/assembly')
+              def git(*args, data=None):
+                  return subprocess.run(['git', *args], env=env, input=data, stdout=subprocess.PIPE, check=True).stdout
+              git('fetch', '--no-tags', '--depth=4', 'https://github.com/pyranges/pyranges1.git',
+                  *[f'refs/pull/{n}/head:refs/checked/pr{n}' for n in heads])
+              for n, rev in heads.items():
+                  assert git('rev-parse',f'refs/checked/pr{n}').decode().strip()==rev
+                  assert git('merge-base',base,rev).decode().strip()==base
+              assert git('rev-parse','HEAD').decode().strip()==head
+              entries={}
+              patches={}
+              marker='# 1.5.3 (26.12.26)'
+              for n,rev in {0:head,**heads}.items():
+                  names=git('diff','--no-renames','--name-only',base,rev).decode().splitlines()
+                  assert sorted(names)==sorted(expected[n]),(n,names)
+                  print("REVIEWED PATHS",n,rev,names)
+                  code=[p for p in names if p.endswith('.py')]
+                  patches[n]=git('diff','--no-renames',base,rev,'--',*code)
+                  if docs[0] in names:
+                      for path in docs:
+                          original=git('show',base+':'+path).decode()
+                          updated=git('show',rev+':'+path).decode()
+                          start=original.index(marker)
+                          entry=updated[start:updated.index(marker)]
+                          title,line,blank=entry.splitlines()
+                          assert title=='# Unreleased' and line.startswith('- ') and not blank
+                          assert updated.replace(entry,'',1)==original
+                          assert entries.setdefault(n,line)==line
+                      if n:
+                          git('read-tree',head)
+                          result=subprocess.run(['git','apply','--cached','--check','-'],env=env,
+                              input=git('diff',base,rev,'--',*docs),capture_output=True)
+                          print('DOCUMENT PATCH CHECK',n,result.returncode,result.stderr.decode().splitlines())
+              checks=0
+              for mask in range(32):
+                  selected=[n for j,n in enumerate(heads) if mask & (1<<j)]
+                  orders=[(0,*selected),(*reversed(selected),0)]
+                  trees=[]
+                  for order in orders:
+                      git('read-tree',base)
+                      for n in order:
+                          git('apply','--cached','-',data=patches[n])
+                      assert not git('diff','--cached',head,'--',*expected[0][:2])
+                      trees.append(git('diff','--cached',base,'--','pyranges1','tests'))
+                      checks+=1
+                  assert trees[0]==trees[1],selected
+                  lines=[entries[n]for n in [*selected,0]if n in entries]
+                  for path in docs:
+                      original=git('show',base+':'+path).decode()
+                      section='# Unreleased\n'+'\n'.join(lines)+'\n\n'
+                      new=original.replace(marker,section+marker,1)
+                      assert new.count('# Unreleased')==1 and all(new.count(line)==1 for line in lines)
+                      assert new.replace(section,'',1)==original
+                      if mask==31:
+                          Path(path).write_text(new)
+                  if mask==31:
+                      for n in selected:
+                          git('apply','-',data=patches[n])
+                      assert not git('diff','--','pyranges1','tests')
+                      for p in ['tests/unit/test_resize_ranges.py','tests/unit/test_extend_orfs.py','tests/unit/seqs/test_translate_cache.py']:
+                          assert Path(p).read_bytes()==git('show',':'+p)
+              print('ASSEMBLY',checks,'applications over 32 subsets, identical trees for the two orders, two documents and one heading each')
+              print("ENTRIES",list(entries))
+          PY
+      - name: Prepare upstream environment
+        id: setupenv
+        run: tox --notest
+      - name: Check GFF3 round trips after applying the writer change
+        if: runner.os == 'Linux'
+        run: |
+          py=$(python -c 'import sys; print("py%d%d"%sys.version_info[:2])')
+          ".tox/$py/bin/python" -u - <<'PY'
+          import contextlib, gzip, itertools, os, platform, subprocess, sys, types
+          from collections import Counter
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          import pandas as pd
+          import pyarrow as pa
+          import pyranges1 as pr
+          from pyranges1 import readers as after
+          old = types.ModuleType('pyranges1.unmodified_readers')
+          old.__package__ = 'pyranges1'
+          sys.modules[old.__name__] = old
+          exec(compile(subprocess.check_output(['git','show','HEAD^^:pyranges1/readers.py']),'upstream_readers.py','exec'),old.__dict__)
+          assert Path(after.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          assert Path(after.__file__).read_bytes()==subprocess.check_output(['git','show','HEAD:pyranges1/readers.py'])
+          print('ENV',platform.platform(),platform.python_version(),pd.__version__,pa.__version__,after.__file__)
+          src={'Chromosome':['chr1','chr1'],'Start':[10,20],'End':[15,25],'Source':['a',None],'Score':[1.5,None],'Strand':['+',None]}
+          expected=['chr1\ta\t.\t11\t15\t1.5\t+\t.\t','chr1\t.\t.\t21\t25\t.\t.\t.\t']
+          def read(reader,path,api,limit,arrow):
+              with contextlib.nullcontext() if arrow else patch.object(reader,'_pyarrow_csv',return_value=None):
+                  try:
+                      return getattr(reader,api)(path,nrows=limit)
+                  except ValueError as e:
+                      if limit!=0:raise
+                      return (type(e).__name__,str(e))
+          totals=Counter()
+          with TemporaryDirectory() as tmp:
+              for attrs in [False,True]:
+                  gr=pr.PyRanges({**src,**({'ID':['one','two']}if attrs else {})})
+                  rows=gr.to_gff3().splitlines()
+                  assert rows==[s+('ID='+k if attrs else '') for s,k in zip(expected,['one','two'])],rows
+                  print('WRITER #229',rows)
+                  for pos,eol,compress in itertools.product([None,0,1,6,7],['\n','\r\n'],[False,True]):
+                      header='##gff-version 3'+eol
+                      content=eol.join(rows)+eol
+                      if pos is not None:
+                          padding=262144-pos-len(header)-len(content)-1-len(eol)
+                          header+='#'+'x'*padding+eol
+                          assert len(header+content)==262144-pos
+                          content+='##FASTA'+eol+'>chr1'+eol+'NNNN'+eol
+                      raw=(header+content).encode('ascii')
+                      f=Path(tmp)/('case.gff3.gz' if compress else 'case.gff3')
+                      f.write_bytes(gzip.compress(raw,mtime=0) if compress else raw)
+                      for api,n,arrow in itertools.product(['read_gff3','read_gff'],[None,0,1,2,3],[True,False]):
+                          if n is not None and not arrow:continue
+                          a,b=[read(r,f,api,n,arrow)for r in [old,after]]
+                          if isinstance(a,tuple):
+                              assert n==0 and a==b,(a,b)
+                              totals['same_zero_exception']+=1
+                              continue
+                          pd.testing.assert_frame_equal(a,b,check_exact=True,check_categorical=True)
+                          size=min(n,2)if n is not None else 2
+                          assert b.Start.tolist()==[10,20][:size] and b.End.tolist()==[15,25][:size],(api,n,pos,b)
+                          assert b.Chromosome.tolist()==['chr1','chr1'][:size]
+                          if attrs and size:assert b.ID.tolist()==['one','two'][:size]
+                          if size==2:
+                              assert b.Source.tolist()==['a','.'] and b.Strand.tolist()==['+','.']
+                          totals['same_table']+=1
+          print('MATCH',dict(totals))
+          assert sum(totals.values())==480 and totals['same_table']>=400
+          PY
+      - name: Run upstream checks and interval oracles
+        if: ${{ !cancelled() && steps.setupenv.outcome == 'success' }}
+        run: tox --skip-pkg-install -- tests/oracle
