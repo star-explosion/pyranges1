@@ -23,7 +23,7 @@ available at https://pyranges1.readthedocs.io/
 
 ```
 # Unreleased
-- The GFF3 reader uses less temporary memory when checking for a FASTA section.
+- The GFF3 reader uses less memory to find FASTA sections and can stop scanning early for uncompressed previews.
 
 # 1.5.3 (26.12.26)
 - `read_pairs` and `read_paf` return an empty result for `nrows=0` and raise `ValueError` for negative limits (gh-221).
