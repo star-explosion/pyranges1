@@ -1,0 +1,134 @@
+name: Check GFF3 row limits between partial reads and a whole TAIR10 annotation
+on:
+  push:
+    branches: ['verify/gff3-high-limit-4d9bb65']
+permissions:
+  contents: read
+jobs:
+  blocks:
+    if: github.repository == 'star-explosion/pyranges1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 26
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONHASHSEED: "0"
+      OPENBLAS_NUM_THREADS: "1"
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 4d9bb65973faa6903fb3312a72001f1948c1856e
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Verify both revisions and fetch the pinned TAIR10 annotation
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 4d9bb65973faa6903fb3312a72001f1948c1856e
+          test "$(git rev-parse HEAD^)" = 0470b1559d14945e174eb567dfd50f4927799237
+          test "$(git rev-parse HEAD^^)" = 4b74e9fc8228cd8c69ee44bdd5e606d7a8182242
+          git diff --check HEAD^^ HEAD
+          git log -3 --format='%H %s'
+          git diff --stat HEAD^^ HEAD
+          test "$(git diff --name-only HEAD^^ HEAD -- pyranges1/)" = "pyranges1/readers.py"
+          python -m pip install -q -e . 'pandas==3.1.2'
+          git worktree add --detach ../baseline HEAD^^
+          grep -m1 'model name' /proc/cpuinfo
+          python -V
+          python -m pip freeze | grep -Ei '^(gtfreader|numpy|ruranges|pandas)=='
+          curl -fsSL --retry 3 'https://raw.githubusercontent.com/schneebergerlab/plotsr/d2da00875c96a34dd758487f3967fa223228843d/example/TAIR10_GFF3_genes.gff.gz' -o tair.gff3.gz
+          test "$(stat -c %s tair.gff3.gz)" = 4688877
+          python - <<'PY'
+          import gzip
+          from pathlib import Path
+          data=gzip.decompress(Path('tair.gff3.gz').read_bytes())
+          assert len(data)==44139005 and b'##FASTA' not in data
+          assert sum(1 for row in data.splitlines() if row.strip() and not row.startswith(b'#'))==590264
+          Path('tair.gff3').write_bytes(data)
+          PY
+      - name: Measure large nrows including limits past EOF with two baseline controls
+        run: |
+          set -euo pipefail
+          cat > read.py <<'PY'
+          from pathlib import Path
+          import os,time,gc,sys,importlib.util,json
+          sys.path.insert(0,str(Path.cwd()))
+          import pyranges1 as pr
+          from pyranges1 import readers
+          assert Path(readers.__file__).resolve()==Path('pyranges1/readers.py').resolve()
+          assert readers._compiled_gff3_parser() is not None
+          assert importlib.util.find_spec('pyarrow') is None
+          path=Path(sys.argv[1])
+          limit=int(sys.argv[2])
+          def peak():
+              return int(next(l for l in Path('/proc/self/status').read_text().splitlines() if l.startswith('VmHWM:')).split()[1])/1024
+          original=readers._gff3_records_before_fasta
+          seen=[]
+          def scan(*args,**kwargs):
+              start=time.perf_counter_ns()
+              hit=original(*args,**kwargs)
+              seen.append((time.perf_counter_ns()-start)*1e-6)
+              assert hit is None or hit==limit<=590264
+              return hit
+          readers._gff3_records_before_fasta=scan
+          gc.collect()
+          start=time.perf_counter_ns()
+          df=pr.read_gff3(path,nrows=limit)
+          ms=(time.perf_counter_ns()-start)*1e-6
+          rss=peak()
+          assert len(seen)==1 and df.shape==(min(limit,590264),14)
+          assert str(df.Chromosome.iat[0])=='Chr1'
+          assert df.index[0]==0 and df.index[-1]==len(df)-1
+          print(json.dumps([ms,seen[0],ms-seen[0],rss]))
+          PY
+          python -u - <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import itertools,json,random,subprocess,sys
+          root=Path.cwd()
+          roots=[root.parent/'baseline',root,root.parent/'baseline']
+          rng=random.Random(37)
+          orders=list(itertools.permutations(range(3)))*2
+          rng.shuffle(orders)
+          records={n:[] for n in [1000,300000,590264,1000000]}
+          for it,order in enumerate([(0,1,2)]+orders):
+              for path in list(records)[::1 if it%2==0 else -1]:
+                  samples=[None]*3
+                  for j in order:
+                      text=subprocess.check_output([sys.executable,str(root/'read.py'),str(root/"tair.gff3"),str(path)],cwd=roots[j],text=True)
+                      samples[j]=json.loads(text.strip().splitlines()[-1])
+                      assert len(samples[j])==4 and min(samples[j])>0
+                  print('SAMPLE',it,path,order,samples)
+                  if it:records[path].append(samples)
+          for path,rows in records.items():
+              print('RAW',path,json.dumps(rows))
+              for k,label in enumerate(['read_ms','scan_ms','rest_ms','peak_MiB']):
+                  a,b,c=zip(*[(x[k],y[k],z[k])for x,y,z in rows])
+                  mean=[(x+z)/2 for x,z in zip(a,c)]
+                  diff=[x-y for x,y in zip(mean,b)]
+                  pct=[100*(1-y/x) for x,y in zip(mean,b)]
+                  print('RESULT',path,label,'upstream',median(mean),'candidate',median(b),'saved',median(diff),'percent',median(pct),'wins',sum(x>0 for x in diff),'control difference',median(abs(x-z)for x,z in zip(a,c)))
+          print('PASS 12 rounds, 6 orders twice, 4 upper bounds, 156 fresh processes with warmups')
+          PY
+          python -u - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          import pandas as pd
+          from pyranges1 import readers as new
+          spec=importlib.util.spec_from_file_location("pyranges1.original_reader",Path("../baseline/pyranges1/readers.py"))
+          old=importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(old)
+          assert Path(old.__file__).resolve()!=Path(new.__file__).resolve()
+          for api in ['read_gff3','read_gff']:
+              for lim in [1000,300000,590264,1000000]:
+                  a=getattr(old,api)('tair.gff3',nrows=lim)
+                  b=getattr(new,api)('tair.gff3',nrows=lim)
+                  pd.testing.assert_frame_equal(a,b,check_exact=True,check_like=False)
+                  assert a.shape==(min(lim,590264),14)
+                  print('IDENTICAL',api,lim,a.shape)
+                  del a,b
+          PY
+          git diff --exit-code HEAD -- pyranges1 tests
+          git -C ../baseline diff --exit-code HEAD -- pyranges1 tests
